@@ -199,6 +199,17 @@ For banding that varies between launches, add `-More @{VICTORY_RTV_FORMAT_LOG='1
 
 See the [upstream usage notes](docs/README-fxceless.md) for additional commands and [frame replay](docs/replay.md) for capturing and replaying a frame locally.
 
+### Testing write marks
+
+With `VICTORY_WRITE_MARKS=1`, translated shaders that store through raw guest addresses, such as the ray-tracing builder, mark each 64 KiB page they write. The runtime then compares only marked pages when it looks for what those shaders wrote. This applies to host copies that shaders cannot also write through a buffer view. The snapshot taken before each submission is unchanged, so this saves the compare and not the copy. The switch is off by default because it has not been run on a GPU. Without it, shaders are translated as before. Turning it on rebuilds the shader cache once.
+
+Run `check` first. It compares everything as before and warns about any changed piece whose page was not marked, which `1` would lose. The `write marks per frame` log line should report 0 such pieces. It also shows how many megabytes `1` would leave out, and how many stay compared because shaders can write those copies through views. A later submission still on the card can cause a false report, so confirm a nonzero count with `VICTORY_RELAY=0` (via `-More`). Then run with `1` on the same save and camera and compare frame times with the switch unset.
+
+```powershell
+$env:RUST_LOG = 'warn,victory_gpu::shadow=info'
+.\scripts\play.ps1 -Exe 'D:\victory-data\game\game.exe' -Console series-s -RayTracing -Machine 4070tisuper -More @{ VICTORY_WRITE_MARKS='check' }
+```
+
 ## Credits
 
 Vice-Tay grew out of codec-d's `cool_fox`, which brought NVIDIA work to avatarmanz's VIctory tree. Imported work retains its original authorship and commit references. The [full credits](docs/credits.md) list the contributors in the project's history.

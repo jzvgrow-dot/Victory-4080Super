@@ -435,6 +435,12 @@ pub(crate) struct Shadow {
     /// hold the copy's bytes as they are now, and whether the snapshot is
     /// counted in [`KEPT_BYTES`].
     kept: Mutex<(Vec<bool>, bool)>,
+    /// Whether shaders were ever given the copy to write through a view
+    /// ([`Shadow::gpu_writes`], [`Shadow::view_made`]). Those writes leave
+    /// no mark, so its declared ranges are compared whole ([`write_marks`]).
+    // shortcut: once and for the whole copy; keep the ranges views were
+    // given if the compare of such copies is what stays slow.
+    viewed: AtomicBool,
     /// When the copy was last asked for (`crate::host::moment`): a window
     /// outside buffers nothing asked for in a while, and nothing holds, is
     /// let go ([`let_go_idle`]).
@@ -2439,26 +2445,88 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
-                None => (0, 0, 0, 0, 0),
+                Some(before) => {
+                    (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to, shadow.marked_only())
+                }
+                None => (0, 0, 0, 0, 0, false),
             }
         })
         .collect();
     find_pieces(scans)
 }
 
+/// `VICTORY_WRITE_MARKS`: what the compare that finds shader writes makes
+/// of the pages shaders mark as they store at raw addresses
+/// (`crate::memory::marked`; the same switch has the translator emit the
+/// marks, `victory_shader::emit::write_marks`). Unset or `0`: nothing,
+/// every declared piece is compared. `1`: a piece of a copy only such
+/// stores write
+/// ([`Shadow::marked_only`]) is compared only if its page is marked.
+/// `check`: every piece is compared as without the switch, and a piece
+/// that differs with its page unmarked is counted and named: a store the
+/// marks missed, which `1` would lose. (A later submission still on the
+/// card can show there too: its bytes may be seen before its mark. Exact
+/// with `VICTORY_RELAY=0`, every submission waited for.)
+#[derive(Clone, Copy, PartialEq)]
+enum Marks {
+    Off,
+    Skip,
+    Check,
+}
+
+fn write_marks() -> Marks {
+    static MODE: std::sync::OnceLock<Marks> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_WRITE_MARKS").as_deref() {
+        Ok("1") => Marks::Skip,
+        Ok("check") => Marks::Check,
+        _ => Marks::Off,
+    })
+}
+
+/// Whether a 64 KiB piece of a copy (`now`, at title address `at`) differs
+/// from the snapshot's (`old`); `marked_only` as [`Shadow::marked_only`]
+/// says of the copy.
+fn piece_differs(marked_only: bool, at: usize, now: &[u8], old: &[u8]) -> bool {
+    let mode = write_marks();
+    if mode == Marks::Off {
+        return now != old;
+    }
+    if !marked_only {
+        BACK_CLASS[9].fetch_add(now.len() as u64, Ordering::Relaxed);
+        return now != old;
+    }
+    if crate::memory::marked(at) {
+        return now != old;
+    }
+    BACK_CLASS[7].fetch_add(now.len() as u64, Ordering::Relaxed);
+    if mode == Marks::Skip {
+        return false;
+    }
+    let differs = now != old;
+    if differs {
+        BACK_CLASS[8].fetch_add(1, Ordering::Relaxed);
+        // The first few of the run are named; the frame line counts all.
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::warn!(at = format_args!("{at:#x}"), "write marks: a piece of a host copy differs from its snapshot, and no shader marked its page");
+        }
+    }
+    differs
+}
+
 /// For each of `scans` (where a copy's bytes are, where its snapshot's
-/// are, the title address the copy starts at, offsets from and to): the
-/// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
-/// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
-/// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
-/// work of about [`WIDE_JOB`] bytes that hold whole pieces.
-fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
+/// are, the title address the copy starts at, offsets from and to, and
+/// [`Shadow::marked_only`]): the 64 KiB pieces (cut at multiples of 64 KiB
+/// of title memory, as [`Shadow::differing`] cuts them) of `[from, to)`
+/// whose bytes differ, as (offset, bytes) in order. On several threads
+/// ([`wide`]), in pieces of work of about [`WIDE_JOB`] bytes that hold
+/// whole pieces.
+fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize, bool)>) -> Vec<Vec<(usize, usize)>> {
     // What a job finds: (which scan, its place among that scan's jobs, the
     // pieces).
     type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
     // A job's part of a scan: the scan, then which and place.
-    type Part = (usize, usize, usize, usize, usize, usize, usize);
+    type Part = (usize, usize, usize, usize, usize, bool, usize, usize);
     let found: Arc<Mutex<Found>> = Arc::default();
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
@@ -2471,7 +2539,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         let found = found.clone();
         jobs.push(Box::new(move || {
             let mut mine: Found = Vec::with_capacity(group.len());
-            for (data, before, start, from, to, which, place) in group {
+            for (data, before, start, from, to, marked_only, which, place) in group {
                 let mut pieces = Vec::new();
                 let mut at = from;
                 while at < to {
@@ -2486,7 +2554,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                             std::slice::from_raw_parts((before + at) as *const u8, n),
                         )
                     };
-                    if now != old {
+                    if piece_differs(marked_only, start + at, now, old) {
                         pieces.push((at, n));
                     }
                     at += n;
@@ -2497,7 +2565,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }));
     };
     let count = scans.len();
-    for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
+    for (which, (data, before, start, from, to, marked_only)) in scans.into_iter().enumerate() {
         let (mut at, mut place) = (from, 0);
         while at < to {
             // Cut where pieces end, so that every job sees whole pieces.
@@ -2509,7 +2577,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                     next = (at + PIECE - (start + at) % PIECE).min(to);
                 }
             }
-            group.push((data, before, start, at, next, which, place));
+            group.push((data, before, start, at, next, marked_only, which, place));
             bytes += next - at;
             place += 1;
             at = next;
@@ -2534,8 +2602,10 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
 /// on the CPU (copies not in the card's memory): bytes snapshotted in
 /// windows outside buffers and in title buffers' copies; bytes compared in
 /// windows, in buffers' copies, and of those in copies of 1 MiB or more;
-/// ranges compared in windows and in buffers' copies.
-static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// ranges compared in windows and in buffers' copies; with
+/// [`write_marks`], bytes of those in unmarked pages, unmarked pieces that
+/// differed, and bytes in copies shaders also write through views.
+static BACK_CLASS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// For the frame-rate line: where the CPU's search for shader writes goes
 /// (per frame). A copy of a title buffer can go to the card's memory,
@@ -2560,6 +2630,18 @@ pub(crate) fn back_line(frames: f64) {
         mb(c[1]),
         mb(c[4]),
     );
+    let mode = write_marks();
+    if mode != Marks::Off {
+        tracing::info!(
+            "write marks per frame (VICTORY_WRITE_MARKS): {:.1} MB of the ranges above {} the compare, no shader marked their \
+             pages; {:.1} MB in copies shaders also write through views, compared whole; {:.0} pieces differed with their \
+             page unmarked since the last line",
+            mb(c[7]),
+            if mode == Marks::Skip { "left out of" } else { "that `1` would leave out of" },
+            mb(c[9]),
+            c[8] * frames,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2625,7 +2707,7 @@ mod wide_tests {
         let mut wanted = Vec::new();
         for start in [0usize, 4096, PIECE - 16, 0xd_b790_df00] {
             for (from, to) in [(0, len), (0, 1), (1, 2), (PIECE - 1, PIECE + 1), (3 * PIECE, 3 * PIECE), (12345, len - 1), (WIDE_JOB - 3, 2 * WIDE_JOB + 10)] {
-                scans.push((data, before, start, from, to));
+                scans.push((data, before, start, from, to, false));
                 let mut pieces = Vec::new();
                 let mut at = from;
                 while at < to {
@@ -2638,8 +2720,11 @@ mod wide_tests {
                 wanted.push(pieces);
             }
         }
+        // A nonempty, entirely unchanged scan spanning multiple worker jobs.
+        scans.push((before, before, 0, 0, len, false));
+        wanted.push(Vec::new());
         // A scan of nothing (a range whose snapshot is gone).
-        scans.push((0, 0, 0, 0, 0));
+        scans.push((0, 0, 0, 0, 0, false));
         wanted.push(Vec::new());
         assert_eq!(find_pieces(scans), wanted);
     }
@@ -4060,6 +4145,7 @@ impl Shadow {
             before: Mutex::default(),
             merging: RwLock::default(),
             kept: Mutex::default(),
+            viewed: AtomicBool::new(false),
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
@@ -4074,6 +4160,20 @@ impl Shadow {
             mapped: false,
             place: None,
         }
+    }
+
+    /// Whether the compare of the copy's declared ranges may leave out the
+    /// pieces whose pages no shader marked ([`write_marks`]): shaders can
+    /// only have written the copy by stores at raw addresses.
+    fn marked_only(&self) -> bool {
+        !self.viewed.load(Ordering::Relaxed)
+    }
+
+    /// Shaders can write the copy through a view from now on: one was made
+    /// of it in a view heap (`crate::descriptor::host`), which a shader that
+    /// picks its views by index may store through without any declaration.
+    pub(crate) fn view_made(&self) {
+        self.viewed.store(true, Ordering::Relaxed);
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -4093,6 +4193,13 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.viewed.store(true, Ordering::Relaxed);
+        self.gpu_writes_marked(list, address, len);
+    }
+
+    /// [`Shadow::gpu_writes`] for stores at raw addresses, whose shaders
+    /// mark the pages they write ([`write_marks`]).
+    pub(crate) fn gpu_writes_marked(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -4383,7 +4490,7 @@ impl Shadow {
     /// `from` on), as (offset, bytes) in order; compared on several threads
     /// when the range is big.
     fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
-        let (start, data) = (self.start as usize, self.data as usize);
+        let (start, data, marked_only) = (self.start as usize, self.data as usize, self.marked_only());
         let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
             let mut found = Vec::new();
             let mut at = a;
@@ -4392,7 +4499,7 @@ impl Shadow {
                 // SAFETY: inside the mapping, which nothing writes while a
                 // submission's results are compared.
                 let host = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
-                if host != &before[at - from..at - from + n] {
+                if piece_differs(marked_only, start + at, host, &before[at - from..at - from + n]) {
                     found.push((at, n));
                 }
                 at += n;

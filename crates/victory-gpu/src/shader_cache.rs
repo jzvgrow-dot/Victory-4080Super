@@ -105,6 +105,9 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
+        // Whether raw stores mark their pages: a translation without the
+        // marks must never be served to a run that trusts them.
+        bytes.push(u8::from(victory_shader::emit::write_marks()));
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same

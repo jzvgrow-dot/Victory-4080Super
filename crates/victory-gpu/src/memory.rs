@@ -68,8 +68,9 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
-use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
+use victory_shader::emit::{MEMORY_FAULTS, MEMORY_MARKS_BASE, MEMORY_MARKS_DWORDS, MEMORY_PAGES, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::host::HostHeap;
@@ -226,6 +227,41 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// The written-page marks in [`MEMORY`]'s faults buffer
+/// (`MEMORY_MARKS_BASE`), which is kept for the run: a bit per directory
+/// page, set by every shader store at a raw address since [`clear_marks`].
+static MARKS: AtomicPtr<u32> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Whether a shader may have stored at a raw address in the directory page
+/// of title address `at` since the marks were cleared: so where nothing
+/// says (no shader has used title memory by address yet, an address past
+/// the directory).
+pub(crate) fn marked(at: usize) -> bool {
+    marked_in(MARKS.load(Ordering::Acquire), at)
+}
+
+fn marked_in(marks: *const u32, at: usize) -> bool {
+    let page = at / PAGE as usize;
+    if marks.is_null() || page >= MEMORY_PAGES as usize {
+        return true;
+    }
+    // SAFETY: inside the marks (`MEMORY_MARKS_DWORDS`); the card may be
+    // setting bits, of submissions that are not looked at yet.
+    let word = unsafe { marks.add(page / 32).read_volatile() };
+    word >> (page % 32) & 1 != 0
+}
+
+/// The marks start afresh. Only with no submission on the card and none
+/// being copied back (`crate::host::sweep`): a mark cleared before its
+/// store is looked for is a store lost.
+pub(crate) fn clear_marks() {
+    let marks = MARKS.load(Ordering::Acquire);
+    if !marks.is_null() {
+        // SAFETY: the marks' dwords; nothing on the card writes them now.
+        unsafe { std::ptr::write_bytes(marks, 0, MEMORY_MARKS_DWORDS as usize) };
+    }
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -242,10 +278,11 @@ impl Memory {
         let entries = crate::upload::reserve(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        // The faults, then the written-page marks ([`MEMORY_MARKS_BASE`]).
+        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS + MEMORY_MARKS_DWORDS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
+        unsafe { std::ptr::write_bytes(data, 0, (MEMORY_FAULTS + MEMORY_MARKS_DWORDS) as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
@@ -949,6 +986,10 @@ pub(crate) fn ready(
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Memory::new();
+        if let Some(m) = guard.as_ref() {
+            // SAFETY: inside the faults buffer `new` made.
+            MARKS.store(unsafe { m.faults.1.add(MEMORY_MARKS_BASE as usize) }, Ordering::Release);
+        }
     }
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
@@ -1319,6 +1360,24 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host reads the bit translated stores set
+    /// (`victory_shader::emit::MEMORY_MARKS_BASE`), and takes a page it
+    /// cannot tell about as written.
+    #[test]
+    fn a_page_is_marked_by_its_bit_and_where_nothing_says() {
+        use super::{MEMORY_MARKS_DWORDS, MEMORY_PAGES, marked_in};
+        let mut marks = vec![0u32; MEMORY_MARKS_DWORDS as usize];
+        let page = 0x1_0021;
+        marks[page / 32] = 1 << (page % 32);
+        let at = |page: usize| page * PAGE as usize;
+        assert!(marked_in(marks.as_ptr(), at(page)));
+        assert!(marked_in(marks.as_ptr(), at(page + 1) - 1));
+        assert!(!marked_in(marks.as_ptr(), at(page) - 1));
+        assert!(!marked_in(marks.as_ptr(), at(page + 1)));
+        assert!(marked_in(std::ptr::null(), at(page + 1)));
+        assert!(marked_in(marks.as_ptr(), at(MEMORY_PAGES as usize)));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

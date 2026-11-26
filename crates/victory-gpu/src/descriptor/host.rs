@@ -4443,6 +4443,7 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
+    shadow.view_made();
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device

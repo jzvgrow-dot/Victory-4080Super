@@ -3813,29 +3813,18 @@ impl<'a> Lower<'a> {
 
     /// Title memory at the 40-bit address `lo`, `hi` (`shader.rs`
     /// `SLOT_MEMORY`): the handle of the raw view of the host copy holding
-    /// it and the byte in that view. A page without a copy reads zeros
+    /// it and the byte in that view, and its directory page. A page without a copy reads zeros
     /// (and drops writes) through the null view at the first slot, and its
     /// number is left for the host, for lanes that run (`guard`). Goes on in
     /// another block.
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
-    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V, V) {
+        use super::shader::{MEMORY_FAULTS, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let page = self.memory_page(lo, hi);
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k16, k8) = (k(self, 16), k(self, 0xFF));
-        let low = self.s.m.bin(c, Bin::LShr, lo, k16);
-        let high = self.s.m.bin(c, Bin::And, hi, k8);
-        let high = self.s.m.bin(c, Bin::Shl, high, k16);
-        let page = self.s.m.bin(c, Bin::Or, low, high);
-        // Inside the directory whatever the address (lanes that do not run
-        // compute one too); its last entry is never filled.
-        let last = k(self, MEMORY_PAGES - 1);
-        let page = self
-            .s
-            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
-        self.s.m.tag(page, Tag::Clamp);
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
@@ -3897,7 +3886,59 @@ impl<'a> Lower<'a> {
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
-        (h, byte)
+        (h, byte, page)
+    }
+
+    /// The directory page (64 KiB) of the 40-bit title address `lo`, `hi`.
+    fn memory_page(&mut self, lo: V, hi: V) -> V {
+        use super::shader::MEMORY_PAGES;
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k16, k8) = (k(self, 16), k(self, 0xFF));
+        let low = self.s.m.bin(c, Bin::LShr, lo, k16);
+        let high = self.s.m.bin(c, Bin::And, hi, k8);
+        let high = self.s.m.bin(c, Bin::Shl, high, k16);
+        let page = self.s.m.bin(c, Bin::Or, low, high);
+        // Inside the directory whatever the address (lanes that do not run
+        // compute one too); its last entry is never filled.
+        let last = k(self, MEMORY_PAGES - 1);
+        let i32t = self.s.t.i32;
+        let page = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
+        self.s.m.tag(page, Tag::Clamp);
+        page
+    }
+
+    /// A store of `bytes` bytes at the title address `lo`, `hi` (directory
+    /// page `page`) marks the pages it writes for the host
+    /// (`MEMORY_MARKS_BASE`): the first byte's, and the last byte's where
+    /// the store crosses into the next page. For lanes that run only.
+    fn mark_written(&mut self, lo: V, hi: V, page: V, bytes: u32) {
+        self.mark_page(page);
+        let (end_lo, end_hi) = self.address_plus(lo, hi, bytes as i32 - 1);
+        let last = self.memory_page(end_lo, end_hi);
+        let crossed = self.s.m.cmp(self.cur, pred::NE, last, page);
+        let at = self.begin_guarded(Some(crossed));
+        self.mark_page(last);
+        self.end_guarded(at, &[]);
+    }
+
+    /// Sets the written-page mark of directory page `page`.
+    fn mark_page(&mut self, page: V) {
+        use super::{MEMORY_MARKS_BASE, SLOT_FAULTS};
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k5, k31, k2, one, base) = (k(self, 5), k(self, 31), k(self, 2), k(self, 1), k(self, 4 * MEMORY_MARKS_BASE));
+        let word = self.s.m.bin(c, Bin::LShr, page, k5);
+        let word = self.s.m.bin(c, Bin::Shl, word, k2);
+        let word = self.s.m.bin(c, Bin::Add, word, base);
+        let bit = self.s.m.bin(c, Bin::And, page, k31);
+        let bit = self.s.m.bin(c, Bin::Shl, one, bit);
+        let marks = self.s.root_uav_handle(SLOT_FAULTS);
+        let (i32t, iu) = (self.s.t.i32, self.s.m.undef(self.s.t.i32));
+        // Operation 2 is OR.
+        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[marks, k2, word, iu, iu, bit]);
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -3950,7 +3991,7 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store);
+        let (h, byte, _) = self.memory(sum, hi, guard, store);
         self.root_copy = Some(h);
         Some((h, byte))
     }
@@ -4000,7 +4041,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            let (h, byte, _) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -4022,13 +4063,16 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
+            let (h, byte, page) = self.memory(lo, hi, guard, true);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
             args.push(self.s.m.i8((1u8 << n) - 1));
             args.push(align);
             let at = self.begin_guarded(guard);
+            if super::write_marks() {
+                self.mark_written(lo, hi, page, u32::from(n) * 4);
+            }
             self.s
                 .op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
             self.end_guarded(at, &[]);
@@ -4049,7 +4093,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard, true);
+        let (h, byte, page) = self.memory(lo, hi, guard, true);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
@@ -4071,6 +4115,9 @@ impl<'a> Lower<'a> {
             _ => return Err(name),
         };
         let at = self.begin_guarded(guard);
+        if super::write_marks() {
+            self.mark_written(lo, hi, page, 4);
+        }
         let was = match simple {
             Some((code, x)) => {
                 let code = self.s.m.i32(code);
@@ -4184,7 +4231,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
+            let (h, byte, _) = self.memory(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(

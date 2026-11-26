@@ -130,6 +130,30 @@ pub use shader::{
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
+/// Written-page marks, after the page faults in the [`SLOT_FAULTS`]
+/// buffer: with [`write_marks`], a store or atomic at a raw address sets
+/// bit `page % 32` of dword `MEMORY_MARKS_BASE + page / 32` for each
+/// 64 KiB directory page it writes, so the host can look for those writes
+/// in marked pages alone.
+pub const MEMORY_MARKS_BASE: u32 = MEMORY_FAULTS;
+pub const MEMORY_MARKS_DWORDS: u32 = MEMORY_PAGES / 32;
+
+/// Whether stores at raw addresses mark the pages they write
+/// (`VICTORY_WRITE_MARKS=1` or `check`; off by default: an atomic into the
+/// PC's memory per store, not yet timed on a card). The host may leave an
+/// unmarked page out of its compare only for shaders translated with it.
+///
+/// Part of the translation: the shader cache keys on it (`victory-gpu`'s
+/// does).
+pub fn write_marks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    WRITE_MARKS.get()
+        || *ON.get_or_init(|| matches!(std::env::var("VICTORY_WRITE_MARKS").as_deref(), Ok("1" | "check")))
+}
+
+thread_local! {
+    static WRITE_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
