@@ -4499,15 +4499,18 @@ impl Shadow {
         // starting before the window's end, and the filter keeps those
         // ending after its start.
         let mut parts = vec![self.inside(address, len)];
-        let overlapping: Vec<(usize, usize)> = pending
-            .range(..(address + len, 0))
-            .copied()
-            .filter(|&(_, e)| e > address)
-            .collect();
-        for &(a, e) in &overlapping {
+        let mut rest = Vec::with_capacity(4);
+        for &(a, e) in pending.range(..(address + len, 0)) {
+            if e <= address {
+                continue;
+            }
+            if a <= address && e >= address + len {
+                parts.clear();
+                break;
+            }
             let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
+            rest.clear();
+            for &(from, to) in &parts {
                 if e <= from || a >= to {
                     rest.push((from, to));
                     continue;
@@ -4519,7 +4522,10 @@ impl Shadow {
                     rest.push((e, to));
                 }
             }
-            parts = rest;
+            std::mem::swap(&mut parts, &mut rest);
+            if parts.is_empty() {
+                break;
+            }
         }
         pending.insert(range);
         self.set_pending(true);
