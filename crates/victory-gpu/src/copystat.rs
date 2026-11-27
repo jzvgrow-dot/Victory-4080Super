@@ -1182,6 +1182,9 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
 pub(crate) fn recorded(started: std::time::Instant) {
     let took = started.elapsed();
     let ns = took.as_nanos() as u64;
+    // The timeline only exists with `diagnostics`; the counters below run
+    // in every build.
+    #[cfg(feature = "diagnostics")]
     crate::timeline::called(took);
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
