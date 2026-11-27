@@ -142,10 +142,8 @@ struct GenerateArgs {
 const _: () = assert!(std::mem::offset_of!(GenerateArgs, generated) == 264);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
 static FRAME_RATES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
 pub(crate) fn frame_rates() -> Option<(f32, f32)> {
     let rates = FRAME_RATES.load(Ordering::Relaxed);
     let rendered = f32::from_bits((rates >> 32) as u32);
@@ -985,11 +983,8 @@ fn record_present(state: &mut State, presented: Option<u32>, enabled: bool) {
     state.real += 1;
     let Some(presented) = presented else {
         state.sample = None;
-        #[cfg(feature = "diagnostics")]
-        {
-            FRAME_RATES.store(0, Ordering::Relaxed);
-            state.cadence = Cadence::default();
-        }
+        FRAME_RATES.store(0, Ordering::Relaxed);
+        state.cadence = Cadence::default();
         return;
     };
     let now = Instant::now();
@@ -1012,16 +1007,16 @@ fn record_present(state: &mut State, presented: Option<u32>, enabled: bool) {
         let real_fps = rendered_frames as f64 / seconds;
         let presented_fps = f64::from(presented_frames) / seconds;
         let generated_fps = generated_frames as f64 / seconds;
+        let rendered = u64::from((real_fps as f32).to_bits());
+        let presented = u64::from((presented_fps as f32).to_bits());
+        let rates = if generated_fps > 0.0 {
+            (rendered << 32) | presented
+        } else {
+            0
+        };
+        FRAME_RATES.store(rates, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
-            let rendered = u64::from((real_fps as f32).to_bits());
-            let presented = u64::from((presented_fps as f32).to_bits());
-            let rates = if generated_fps > 0.0 {
-                (rendered << 32) | presented
-            } else {
-                0
-            };
-            FRAME_RATES.store(rates, Ordering::Relaxed);
             let cadence = std::mem::take(&mut state.cadence);
             if cadence.prepare_seen != 0 || state.context.is_some() {
                 tracing::info!(
@@ -1078,11 +1073,8 @@ pub(crate) fn resize(
     let resized = resize_buffers();
     state.prepared = None;
     state.sample = None;
-    #[cfg(feature = "diagnostics")]
-    {
-        FRAME_RATES.store(0, Ordering::Relaxed);
-        state.cadence = Cadence::default();
-    }
+    FRAME_RATES.store(0, Ordering::Relaxed);
+    state.cadence = Cadence::default();
     if drained {
         _retired = state.context.take();
     }
