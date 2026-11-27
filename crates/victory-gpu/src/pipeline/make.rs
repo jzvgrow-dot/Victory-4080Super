@@ -54,7 +54,7 @@ pub(crate) struct Pending {
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
     shaders
         .iter()
-        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+        .any(|s| s.stage == "compute" && s.with_container(|bytes| bytes.windows(name.len()).any(|w| w == name)))
 }
 
 fn left_out(shaders: &[Arc<Shader>], skip_hashes: &[String]) -> Option<&'static str> {
@@ -724,16 +724,7 @@ mod tests {
 
     #[test]
     fn skipped_hash_leaves_pipeline_unqueued_and_unmatched_queues_normally() {
-        let shader = |hash: &str| {
-            Arc::new(Shader {
-                stage: "compute",
-                hash: hash.to_owned(),
-                container: Vec::new(),
-                ambient: None,
-                probe: None,
-                translated: OnceLock::from(None),
-            })
-        };
+        let shader = |hash: &str| Shader::test_stub("compute", hash);
         let skips = super::super::parse_skip_hashes("32ed072b9f845048");
 
         let skipped = Arc::new(Pending::new_with_skip_hashes(
