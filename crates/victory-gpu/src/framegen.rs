@@ -414,11 +414,9 @@ struct State {
     last_present: Option<u64>,
     real: u64,
     sample: Option<(Instant, u64, u32, u64)>,
-    #[cfg(feature = "diagnostics")]
     cadence: Cadence,
 }
 
-#[cfg(feature = "diagnostics")]
 #[derive(Default)]
 struct Cadence {
     prepare_seen: u64,
@@ -1007,10 +1005,10 @@ fn record_present(state: &mut State, presented: Option<u32>, enabled: bool) {
         let real_fps = rendered_frames as f64 / seconds;
         let presented_fps = f64::from(presented_frames) / seconds;
         let generated_fps = generated_frames as f64 / seconds;
-        let rendered = u64::from((real_fps as f32).to_bits());
-        let presented = u64::from((presented_fps as f32).to_bits());
+        let rendered_bits = u64::from((real_fps as f32).to_bits());
+        let presented_bits = u64::from((presented_fps as f32).to_bits());
         let rates = if generated_fps > 0.0 {
-            (rendered << 32) | presented
+            (rendered_bits << 32) | presented_bits
         } else {
             0
         };

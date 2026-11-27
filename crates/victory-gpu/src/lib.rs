@@ -29,12 +29,12 @@ mod lightprobe;
 mod texlate;
 #[cfg(windows)]
 mod texstore;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
@@ -84,7 +84,7 @@ mod popwatch;
 mod primitive;
 pub mod query;
 pub mod queue;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub mod replay;
 #[cfg(windows)]
 mod residency;

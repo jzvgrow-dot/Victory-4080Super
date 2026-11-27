@@ -608,7 +608,6 @@ pub(crate) fn open_batch(
 
 /// The batched clamp's root signature and pipeline on `device`, for the
 /// replayer.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
 }

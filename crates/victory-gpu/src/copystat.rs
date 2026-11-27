@@ -823,6 +823,10 @@ fn log_memory_map() {
 
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
+///
+/// Diagnostics-only: it reads `shadow::memory`, `texture::memory` and
+/// `resource::census`, which only exist with the feature on.
+#[cfg(feature = "diagnostics")]
 fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
@@ -1289,6 +1293,10 @@ fn page_faults() -> u64 {
 /// presented since the last line, not by `frames` (the frames of the last
 /// second or more: a 4 s frame after an unlogged 4 s frame showed two
 /// frames' counts as one's).
+///
+/// Diagnostics-only: its only caller is the diagnostics-gated meter line,
+/// and it ends in [`log_memory`].
+#[cfg(feature = "diagnostics")]
 pub(crate) fn log(frames: f64) {
     let counted = taken(C::Frames as usize);
     let frames = if counted > 0 { counted as f64 } else { frames };
