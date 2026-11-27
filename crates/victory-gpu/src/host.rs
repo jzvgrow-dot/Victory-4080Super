@@ -2829,12 +2829,20 @@ impl Deferred {
         self.uploads.push(buffer);
     }
 
-    /// The steps recorded last write title memory: what was brought up to
-    /// date before them is not any more.
-    fn title_written(&mut self) {
-        self.refreshed.clear();
-        self.gpu_written.clear();
-        self.filled.clear();
+    /// The steps recorded last write title memory in `[dst, dst + len)`:
+    /// what was brought up to date before them is not any more — but only
+    /// where the write overlaps it. The rest stays known-fresh.
+    fn title_written(&mut self, dst: usize, len: usize) {
+        let to = dst.saturating_add(len);
+        self.refreshed.retain(|&(_, address, bytes)| {
+            !overlaps(address, address.saturating_add(bytes), dst, to)
+        });
+        self.gpu_written.retain(|&(_, address, bytes)| {
+            !overlaps(address, address.saturating_add(bytes), dst, to)
+        });
+        self.filled.retain(|&(source, bytes), _| {
+            !overlaps(source, source.saturating_add(bytes), dst, to)
+        });
     }
 }
 
@@ -6544,7 +6552,7 @@ impl Host {
         }
         batch.fill();
         stage.next("submit: the last refreshes");
-        batch.flush(None);
+        batch.flush(None, None);
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
@@ -7828,7 +7836,7 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
-        deferred.title_written();
+        deferred.title_written(dst as usize, len);
         self.changed_something();
     }
 
@@ -8269,7 +8277,7 @@ impl HostList {
         }
         let mut deferred = self.deferred();
         deferred.copies.push(Step::RawCopy { dst, src, len });
-        deferred.title_written();
+        deferred.title_written(dst, len);
         drop(deferred);
         self.changed_something();
     }
@@ -8333,7 +8341,7 @@ impl HostList {
                         copies += 1;
                     }
                     batch.fill();
-                    batch.title_written(TitleWrite::Copy);
+                    batch.title_written(TitleWrite::Copy, dst, len);
                     crate::port::copied(dst, src, len);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
@@ -8373,7 +8381,7 @@ impl HostList {
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
-                        batch.title_written(TitleWrite::PlacedCopy);
+                        batch.title_written(TitleWrite::PlacedCopy, p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -8393,7 +8401,7 @@ impl HostList {
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
-                    batch.title_written(TitleWrite::Deferred);
+                    batch.title_written(TitleWrite::Deferred, dst, len);
                     // The destination can alias a heap's descriptor records.
                     crate::port_journal::prep_wrote();
                     let _step = crate::timeline::span("a step of ours");
@@ -8522,6 +8530,12 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 /// those known to copy nothing, and those done on several threads.
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether the half-open ranges `[a_from, a_to)` and `[b_from, b_to)`
+/// share a byte. A title write can only stale what it overlaps.
+fn overlaps(a_from: usize, a_to: usize, b_from: usize, b_to: usize) -> bool {
+    a_from < b_to && b_from < a_to
+}
 
 /// The list step that needs to see pending refreshes completed.
 enum TitleWrite {
@@ -9176,11 +9190,16 @@ impl Batch {
         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
-    /// Before a step that writes title memory: pending refreshes are done
-    /// first, and textures are checked again after it.
-    fn title_written(&mut self, write: TitleWrite) {
-        self.flush(Some(write));
-        self.ahead.clear();
+    /// Before a step that writes title memory in `[dst, dst + len)`:
+    /// pending refreshes are done first, and textures are checked again
+    /// after it. Only the refreshes the write overlaps are redone — the
+    /// rest stay pending, still indexed, exactly as they were. (The
+    /// textures are not range-keyed, so they are still checked wholesale.)
+    fn title_written(&mut self, write: TitleWrite, dst: usize, len: usize) {
+        self.flush(Some(write), Some((dst, len)));
+        let to = dst.saturating_add(len);
+        self.ahead
+            .retain(|_, range| !overlaps(range.0, range.1, dst, to));
         self.textures.clear();
     }
 
@@ -9423,10 +9442,33 @@ impl Batch {
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
     }
 
-    fn flush(&mut self, _write: Option<TitleWrite>) {
+    fn flush(&mut self, _write: Option<TitleWrite>, range: Option<(usize, usize)>) {
         self.refresh_textures();
-        self.index.clear();
+        // A title write only stales the refreshes it overlaps: those are
+        // the ones the flush redoes. The rest are kept aside and put back
+        // afterwards, indexed at their new places.
+        let kept = match range {
+            Some((dst, len)) => {
+                let to = dst.saturating_add(len);
+                let (overlapping, kept): (Vec<_>, Vec<_>) = self
+                    .refreshes
+                    .drain(..)
+                    .partition(|(_, from, until)| overlaps(*from, *until, dst, to));
+                self.index.clear();
+                self.refreshes = overlapping;
+                kept
+            }
+            None => {
+                self.index.clear();
+                Vec::new()
+            }
+        };
         if self.refreshes.is_empty() {
+            for (i, (shadow, _, _)) in kept.iter().enumerate() {
+                self.index
+                    .insert(std::sync::Arc::as_ptr(shadow) as usize, i);
+            }
+            self.refreshes = kept;
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -9445,6 +9487,15 @@ impl Batch {
                 time.fetch_add(nanos, Ordering::Relaxed);
             }
         }
+        // The kept refreshes go back behind whatever the flush left
+        // (nothing, in the current flush_all — it drains), indexed at
+        // their new places, so a later `add` still coalesces into them.
+        let base = self.refreshes.len();
+        for (i, (shadow, _, _)) in kept.iter().enumerate() {
+            self.index
+                .insert(std::sync::Arc::as_ptr(shadow) as usize, base + i);
+        }
+        self.refreshes.extend(kept);
     }
 
     fn flush_all(&mut self) {
@@ -11732,7 +11783,7 @@ mod refresh_tests {
             for (shadow, at, len) in part {
                 batch.add(shadow, *at, *len);
             }
-            batch.flush(None);
+            batch.flush(None, None);
         }
         crate::watch::ask_once_end();
     }
@@ -12360,12 +12411,33 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert!(!batch.texture_due(&a));
         // A copy into title memory or work that may write it may have
         // changed the texture's memory.
-        batch.title_written(TitleWrite::Copy);
+        batch.title_written(TitleWrite::Copy, 0, 1);
         assert!(batch.texture_due(&a));
         assert!(!batch.texture_due(&a));
         // A fresh submission starts over.
         let mut next = Batch::default();
         assert!(next.texture_due(&a));
+    }
+
+    #[test]
+    fn title_writes_drop_only_the_ranges_they_overlap() {
+        let mut deferred = Deferred::default();
+        // One entry overlapping the write, one clear of it, in each set.
+        deferred.refreshed.insert((0x1000, 100, 50));
+        deferred.refreshed.insert((0x1000, 1000, 50));
+        deferred.gpu_written.insert((0x1000, 100, 50));
+        deferred.gpu_written.insert((0x1000, 1000, 50));
+        deferred.filled.insert((100, 50), 7);
+        deferred.filled.insert((1000, 50), 8);
+        // The write covers [120, 130): it overlaps the [100, 150) entries
+        // and leaves the [1000, 1050) ones known-fresh.
+        deferred.title_written(120, 10);
+        assert!(!deferred.refreshed.contains(&(0x1000, 100, 50)));
+        assert!(deferred.refreshed.contains(&(0x1000, 1000, 50)));
+        assert!(!deferred.gpu_written.contains(&(0x1000, 100, 50)));
+        assert!(deferred.gpu_written.contains(&(0x1000, 1000, 50)));
+        assert!(!deferred.filled.contains_key(&(100, 50)));
+        assert!(deferred.filled.contains_key(&(1000, 50)));
     }
 
     /// The hashing a submission does for textures in physical-page memory,
