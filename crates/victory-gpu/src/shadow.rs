@@ -15,7 +15,7 @@
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -412,8 +412,9 @@ pub(crate) struct Shadow {
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
-    /// title memory there is older than the copy.
-    pending: Mutex<Vec<(usize, usize)>>,
+    /// title memory there is older than the copy. Kept sorted by start, so
+    /// overlap queries only visit ranges that can overlap the window.
+    pending: Mutex<BTreeSet<(usize, usize)>>,
     /// Lock-free mirror of `!pending.is_empty()` so read-only windows and
     /// buffers skip acquiring `pending` on refreshes and flight checks.
     has_pending: AtomicBool,
@@ -1177,8 +1178,14 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
             shadow.copy(from, to);
             continue;
         }
-        let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+        let busy: Vec<(usize, usize)> = shadow
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .range(..(to, 0))
+            .copied()
+            .filter(|&(_, b)| b > from)
+            .collect();
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -4461,15 +4468,24 @@ impl Shadow {
         // the card (`Host::card_before` reads the declared ranges from the
         // lists).
         if self.card.is_some() {
-            pending.push(range);
+            pending.insert(range);
             self.set_pending(true);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
-        // been refreshed since, and keeps the bytes taken then).
+        // been refreshed since, and keeps the bytes taken then). Only the
+        // ranges that can overlap this one are visited: the set is sorted
+        // by start, so `..(address + len, 0)` is exactly the ranges
+        // starting before the window's end, and the filter keeps those
+        // ending after its start.
         let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
+        let overlapping: Vec<(usize, usize)> = pending
+            .range(..(address + len, 0))
+            .copied()
+            .filter(|&(_, e)| e > address)
+            .collect();
+        for &(a, e) in &overlapping {
             let (a, e) = self.inside(a, e - a);
             let mut rest = Vec::with_capacity(parts.len() + 1);
             for (from, to) in parts {
@@ -4486,7 +4502,7 @@ impl Shadow {
             }
             parts = rest;
         }
-        pending.push(range);
+        pending.insert(range);
         self.set_pending(true);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
@@ -4843,7 +4859,12 @@ impl Shadow {
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
         self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+            && self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .range(..(to, 0))
+                .any(|&(_, e)| e > from)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -5214,7 +5235,12 @@ impl Shadow {
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
         if self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+            && self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .range(..(to, 0))
+                .any(|&(_, e)| e > from)
         {
             return false;
         }
@@ -6203,7 +6229,7 @@ mod land_tests {
         let Some(shadow) = copy_of(title, LEN) else {
             return; // no host GPU
         };
-        shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.pending.lock().unwrap().insert((title, title + LEN));
         shadow.set_pending(true);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
