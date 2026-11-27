@@ -2060,7 +2060,22 @@ impl State {
             std::env::var("VICTORY_ROOT_UAV_MB")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
-                .map_or(u64::MAX, |mb| mb << 20)
+                .map_or_else(
+                    || {
+                        // Unset: 512 MiB on a 32 GiB host, 2 GiB elsewhere.
+                        // A root view longer than this is cut to the limit
+                        // (the view, the refresh and the copy back), so
+                        // Scene A must show no root-UAV draw failing or
+                        // falling back to zero-reads; step to 1024 MiB if
+                        // any scene holds more than 512 MiB live.
+                        if crate::residency::limited_host_ram() {
+                            512 << 20
+                        } else {
+                            2048 << 20
+                        }
+                    },
+                    |mb| mb << 20,
+                )
         });
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
