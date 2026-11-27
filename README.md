@@ -1,6 +1,31 @@
 # Victory-4080Super
 
-Merged fork of [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) (base `16edfec`) with [Aviv's write-marks](https://github.com/CRAZECRAZE/VIctory/tree/raw-write-marks) (`f5bce0b67a`) — optimised for RTX 4080 Super (16 GB VRAM) + Ryzen 9 9950X + 32 GB DDR5, targeting a stable 30 FPS. GPL-3.0. Merge step 0 of the merge queue: write-marks first, then NVIDIA DLSS/descriptor work and renderer patches one at a time, each A/B measured.
+**A fork of [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) that merges the best community optimizations for NVIDIA hardware — targeting a stable 30 FPS on an RTX 4080 Super (Ryzen 9 9950X, 32 GB DDR5).**
+
+Base: Vice-Tay `2776268` (Nov 27, 2026). License: GPL-3.0.
+
+## What this fork contributes on top of Vice-Tay
+
+### 1. Raw write-marks — ported from [CRAZECRAZE/VIctory](https://github.com/CRAZECRAZE/VIctory/tree/raw-write-marks) (`f5bce0b67a`)
+
+The compatibility layer re-compares about 2.6 GB of game memory every frame to find what the guest wrote. That is pure CPU memory-bandwidth work — at 30 FPS it is roughly 78 GB/s of compare traffic, sitting inside the 33.7 ms CPU window that dominates the frame. Write-marks lets shaders flag the 64 KiB pages they actually write, so only those pages are compared. It is the single biggest CPU-side win available.
+
+- Ported here from Aviv's `raw-write-marks` branch, with author credit kept on the commit. Vice-Tay had removed the probe infrastructure the original was written against, so this was a genuine re-port across 9 files, not a clean cherry-pick.
+- **Status:** landed in the tree and off by default. It only takes effect once ranges are declared via `gpu_writes_marked` — that activation is validated with a three-run procedure (OFF baseline, check run, ON) before it is trusted.
+
+### 2. Windows CI build
+
+`.github/workflows/build-windows.yml` builds the diag and release binaries on every push to `main`, so the fork is proven to compile.
+
+## What's next
+
+One merge at a time, each A/B-measured on the 4080 Super before the next lands:
+
+1. VIctory-NVIDIA — DLSS and Streamline frame generation, descriptor-heap rework, memory-compares-on-card
+2. Belobug renderer patches, one at a time
+3. fxceless threading, Vice-Tay view dedup, cool_fox residency, and the rest of the queue
+
+The frame is CPU-bound in the translation layer — the 4080 Super sits idle waiting — so the queue is ordered by CPU-side wins first.
 
 # Vice-Tay
 
