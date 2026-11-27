@@ -730,8 +730,11 @@ struct LastDispatch {
 // title hands Streamline — our code never dereferences them, only
 // passes them back to Streamline entry points — and the `LAST` mutex
 // serializes the dispatch-to-present handoff. The struct still has to
-// be Send + Sync for the static mutex to exist at all.
+// be Send + Sync for the static mutex to exist at all. Gated like the
+// struct itself: the default build has no LastDispatch to impl for.
+#[cfg(feature = "fg-dlssg")]
 unsafe impl Send for LastDispatch {}
+#[cfg(feature = "fg-dlssg")]
 unsafe impl Sync for LastDispatch {}
 
 #[cfg(feature = "fg-dlssg")]
