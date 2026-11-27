@@ -93,14 +93,91 @@ fn l3_of_sets() -> Vec<(u32, u32)> {
     sizes
 }
 
+/// The domains of the largest last-level cache of group 0: for each such
+/// cache, the ids of the sets on it, by the cache's own processor mask —
+/// domains right by construction, whatever order the system lists its
+/// processors in. Fewer than two domains: empty.
+fn l3_domains() -> Vec<Vec<u32>> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, GetSystemCpuSetInformation, RelationCache, SYSTEM_CPU_SET_INFORMATION,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // The group-0 records of the largest cache: their masks.
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes) };
+    let mut masks: Vec<u64> = Vec::new();
+    let mut largest = 0u32;
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()) };
+        if info.Size == 0 {
+            break;
+        }
+        if info.Relationship == RelationCache {
+            // SAFETY: a cache record (asked for), with at least its first group mask.
+            let cache = unsafe { &info.Anonymous.Cache };
+            let mask = unsafe { cache.Anonymous.GroupMask };
+            if mask.Group == 0 {
+                if cache.CacheSize > largest {
+                    largest = cache.CacheSize;
+                    masks.clear();
+                }
+                if cache.CacheSize == largest {
+                    masks.push(mask.Mask as u64);
+                }
+            }
+        }
+        at += info.Size as usize;
+    }
+    masks.sort_unstable();
+    masks.dedup();
+    if masks.len() < 2 {
+        return Vec::new();
+    }
+    // Processor indices to set ids, as in `l3_of_sets`.
+    let mut bytes = 0u32;
+    // SAFETY: as for `cpu_sets`.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above.
+    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let mut by_processor: Vec<(u32, u32)> = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: the record's type is CpuSet (the only one there is).
+        let set = unsafe { &info.Anonymous.CpuSet };
+        if set.Group == 0 {
+            by_processor.push((set.LogicalProcessorIndex, set.Id));
+        }
+        at += info.Size as usize;
+    }
+    masks
+        .iter()
+        .map(|&mask| by_processor.iter().filter(|(p, _)| mask >> p & 1 != 0).map(|(_, id)| *id).collect())
+        .collect()
+}
+
 /// Whether the cores of the largest last-level cache count as the fast
 /// ones where all cores are of one class (`VICTORY_CACHE_CORES=0`: not).
 /// On a processor with two core complexes of which one has the stacked cache
 /// (Ryzen 7900X3D, 7950X3D, 9900X3D, 9950X3D) every core reports the same
 /// efficiency class, so nothing was asked for: our threads ran on either
 /// complex. Their work (compares, hashes, copies of tens of megabytes a
-/// frame) is the kind the larger cache serves. Nothing changes on a processor
-/// whose caches are all alike, or with two kinds of cores.
+/// frame) is the kind the larger cache serves. Where the caches are all
+/// alike but there is more than one of them, one cache's cores are still
+/// picked ([`fast_by_domain`]); nothing changes on a processor with a
+/// single last-level cache, or with two kinds of cores.
 fn cache_cores() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_CACHE_CORES") {
@@ -132,6 +209,25 @@ fn fast_by_cache(sets: &[(u32, u8, u8)], l3: &[(u32, u32)]) -> Vec<u32> {
     if fast.len() < 8 { Vec::new() } else { fast }
 }
 
+/// The sets of one last-level cache domain, where every domain's cache is
+/// the same size ([`fast_by_cache`] has nothing to choose by): two
+/// complexes alike (9950X: two of 32 MB) still differ in *which* cache a
+/// set's work lands in — a compare or copy that strays to the other
+/// complex pays the link between them and lands in a cold cache. The
+/// first domain (lowest processors) with at least eight sets, and not
+/// every set, is the fast one.
+fn fast_by_domain(sets: &[(u32, u8, u8)], l3: &[(u32, u32)], domains: &[Vec<u32>]) -> Vec<u32> {
+    let size = |id: u32| l3.iter().find(|s| s.0 == id).map_or(0, |s| s.1);
+    let sizes: Vec<u32> = sets.iter().map(|s| size(s.0)).collect();
+    let (Some(&most), Some(&least)) = (sizes.iter().max(), sizes.iter().min()) else {
+        return Vec::new();
+    };
+    if least == 0 || least != most {
+        return Vec::new();
+    }
+    domains.iter().find(|d| d.len() >= 8 && d.len() < sets.len()).cloned().unwrap_or_default()
+}
+
 /// The fast sets: those of the fastest class if there are slower ones, else
 /// those of the largest cache ([`cache_cores`]). `now`: as things are at this
 /// moment (else whether there could be any, for threads to ask at all).
@@ -141,7 +237,13 @@ fn fast_sets(sets: &[(u32, u8, u8)], now: bool) -> Vec<u32> {
         return by_class;
     }
     static L3: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
-    fast_by_cache(sets, L3.get_or_init(l3_of_sets))
+    let l3 = L3.get_or_init(l3_of_sets);
+    let by_cache = fast_by_cache(sets, l3);
+    if !by_cache.is_empty() {
+        return by_cache;
+    }
+    static DOMAINS: std::sync::OnceLock<Vec<Vec<u32>>> = std::sync::OnceLock::new();
+    fast_by_domain(sets, l3, DOMAINS.get_or_init(l3_domains))
 }
 
 fn fast_of(sets: &[(u32, u8, u8)]) -> Vec<u32> {
@@ -383,6 +485,26 @@ mod tests {
         // A larger cache of under eight sets: nothing.
         let few: Vec<(u32, u32)> = (0..32).map(|i| (256 + i, if i < 4 { 64 * MB } else { 32 * MB })).collect();
         assert!(fast_by_cache(&sets, &few).is_empty());
+    }
+
+    #[test]
+    fn alike_caches_still_pick_one_domain() {
+        // Two complexes alike (9950X): the first domain is fast.
+        let sets = alike(32);
+        let l3: Vec<(u32, u32)> = (0..32).map(|i| (256 + i, 32 * MB)).collect();
+        let domains: Vec<Vec<u32>> = vec![(256..272).collect(), (272..288).collect()];
+        assert_eq!(fast_by_domain(&sets, &l3, &domains), (256..272).collect::<Vec<_>>());
+        // Differing caches are `fast_by_cache`'s call, not this one's.
+        let uneven: Vec<(u32, u32)> = (0..32).map(|i| (256 + i, if i < 16 { 96 * MB } else { 32 * MB })).collect();
+        assert!(fast_by_domain(&sets, &uneven, &domains).is_empty());
+        // A domain of every set (one complex): nothing.
+        assert!(fast_by_domain(&sets, &l3, &[(256..288).collect::<Vec<_>>()]).is_empty());
+        assert!(fast_by_domain(&alike(16), &l3[..16], &[(256..272).collect::<Vec<_>>()]).is_empty());
+        // A first domain under eight sets is passed over for the next.
+        let split: Vec<Vec<u32>> = vec![(256..260).collect(), (260..288).collect()];
+        assert_eq!(fast_by_domain(&sets, &l3, &split), (260..288).collect::<Vec<_>>());
+        // Caches not known: nothing.
+        assert!(fast_by_domain(&sets, &[], &domains).is_empty());
     }
 
     #[test]
