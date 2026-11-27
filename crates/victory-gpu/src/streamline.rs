@@ -682,7 +682,6 @@ pub struct SrResource {
     pub ptr: *mut c_void,
     pub state: u32,
 }
-}
 
 /// Everything one DLSS SR evaluation needs, built from the title's
 /// upscaling dispatch by the HLE. Resource order is the dispatch's:
