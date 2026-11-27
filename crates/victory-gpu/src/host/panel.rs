@@ -578,6 +578,25 @@ fn output_card(c: &mut Canvas, measured: bool) {
     }
 }
 
+/// The menu, on the same canvas as the HUD: a title, the read-only status
+/// rows with the selected one marked, and the keys. The glyph set has no
+/// `>`, so the cursor is `|`. Rows stay read-only until Brief 29 wires
+/// their actions; Enter on one does nothing.
+fn paint_menu(selected: usize) -> Canvas {
+    let mut c = Canvas::new(BASE_W, BASE_H, BG);
+    panel_frame(&mut c);
+    c.heading(14, 8, WHITE, "SUBLOW MENU");
+    c.text(14, 32, 2, MUTED, "F1 OR ESC CLOSES - UP AND DOWN MOVE");
+    for (i, row) in crate::menu::rows().iter().enumerate() {
+        let y = 62 + (i as u32) * 26;
+        let mark = if i == selected { "| " } else { "  " };
+        let color = if i == selected { WHITE } else { MUTED };
+        c.text(14, y, 2, color, &format!("{}{} - {}", mark, row.label, row.value));
+    }
+    c.text(14, BASE_H - 24, 2, MUTED, "ROWS ARE READ-ONLY - ACTIONS LAND WITH BRIEF 29");
+    c
+}
+
 fn paint_hud(s: &Snapshot, framegen: bool) -> Canvas {
     let mut c = Canvas::new(BASE_W, BASE_H, BG);
     let right = BASE_W - 12;
@@ -731,6 +750,18 @@ impl Buffers {
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[slot].1, picture.len()) };
         Some(slot)
     }
+
+    /// The menu, on the same texture as the HUD. The rows are read-only
+    /// status until Brief 29 wires their actions.
+    fn write_menu(&mut self, completed: u64, framegen: bool) -> Option<usize> {
+        let slot = free_upload(&self.upload_fences, self.turn, completed)?;
+        let picture = paint_menu(crate::menu::selected())
+            .pack(self.scale, self.format, self.pitch as usize);
+        self.turn = slot;
+        // SAFETY: the mapping holds the picture and its previous GPU read has finished.
+        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[slot].1, picture.len()) };
+        Some(slot)
+    }
 }
 
 fn free_upload(fences: &[u64; UPLOADS], turn: usize, completed: u64) -> Option<usize> {
@@ -801,6 +832,31 @@ impl Panel {
     pub(super) fn frame(&mut self, line: bool) {
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
+        }
+        // The menu is independent of the panel: F1 toggles it and its keys
+        // are read even while the panel is hidden, so the menu can open
+        // from a clean picture.
+        if crate::menu::pressed() {
+            crate::menu::set_menu_open(!crate::menu::menu_open());
+            self.changed = true;
+        }
+        if crate::menu::menu_open() {
+            match crate::menu::navigate() {
+                Some(crate::menu::Nav::Up) => {
+                    crate::menu::move_selection(false);
+                    self.changed = true;
+                }
+                Some(crate::menu::Nav::Down) => {
+                    crate::menu::move_selection(true);
+                    self.changed = true;
+                }
+                Some(crate::menu::Nav::Close) => {
+                    crate::menu::set_menu_open(false);
+                    self.changed = true;
+                }
+                // Rows are read-only until Brief 29 wires their actions.
+                Some(crate::menu::Nav::Select) | None => {}
+            }
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
@@ -913,10 +969,13 @@ impl Panel {
         target: Target<'_>,
     ) -> Option<PanelCopy> {
         self.last_size = (width, height);
-        if !shown().load(Ordering::Relaxed) || self.failed {
+        // The menu paints on its own: it opens from a clean picture, with
+        // the panel hidden, and takes the texture over while it is open.
+        let menu_open = crate::menu::menu_open();
+        if (!shown().load(Ordering::Relaxed) && !menu_open) || self.failed {
             return None;
         }
-        let snap = self.snap.as_ref()?;
+        let snap = if menu_open { None } else { Some(self.snap.as_ref()?) };
         let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
         let _ours = crate::replay::record::unrecorded();
@@ -954,7 +1013,15 @@ impl Panel {
             self.changed = true;
         }
         let buffers = self.buffers.as_mut()?;
-        let upload = if self.changed { buffers.write(snap, completed, framegen) } else { None };
+        let upload = if self.changed {
+            if menu_open {
+                buffers.write_menu(completed, framegen)
+            } else {
+                buffers.write(snap?, completed, framegen)
+            }
+        } else {
+            None
+        };
         if upload.is_some() { self.changed = false; }
         if upload.is_none() && !buffers.uploaded { return None; }
         let (w, h) = size(scale);

@@ -78,6 +78,21 @@ in that order of size:
   is left to gain from shader code was guessed at under 1 ms.
 - An on-screen panel of numbers (`VICTORY_PANEL`): it helps finding where a frame goes but
   costs some, so it is off and F3 shows it.
+- An F1 menu (`VICTORY_MENU`, Brief 12): F1 opens it from a clean picture, even with the
+  panel hidden; while it is open the title sees no gameplay input at all, and the menu
+  reads the keyboard directly. Its rows are read-only status for now (frame-gen provider,
+  port guard, write-marks mode) — their actions land with Brief 29's mod-menu design.
+
+## The water (first boat mission): no skip
+
+On the water a frame is 46-53 ms, against 33 ms the title needs. Of a 55 ms frame: the
+preparing thread 48 ms (list steps 18, refreshes of host copies 10, steps done on the
+card 7, waiting for descriptor records 6, asking the write watch 5, copies in the
+card's memory 4, the title's bytes under shader writes 4), the card about 41 ms busy,
+36,000 list calls a frame. There is no separable water pass to skip — the cost is the
+same submit-thread and card work the rest of the game pays, just more of it — so no
+water skip is implemented and no default changes. If the water is ever revisited, the
+lever is the preparing thread, not a water switch.
 
 ## What is next
 

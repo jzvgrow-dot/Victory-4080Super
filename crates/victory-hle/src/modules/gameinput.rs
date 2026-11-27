@@ -457,11 +457,20 @@ impl Hub {
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
+    /// While the F1 menu is open the title sees no input at all: pads,
+    /// keys and mouse are replaced with empty values, so held keys reach
+    /// the title as releases and nothing sticks down. The menu itself
+    /// reads the keyboard directly, outside this stream.
     fn poll(&self) {
         let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys(), source.mouse())
+        };
+        let (pads, keys, mouse) = if victory_gpu::menu_open() {
+            ([None; PADS], Vec::new(), None)
+        } else {
+            (pads, keys, mouse)
         };
         let events = self
             .state()
@@ -1839,6 +1848,39 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    #[test]
+    fn menu_open_suppresses_new_input_until_it_closes() {
+        let (hub, host) = fake();
+        let log = Log::default();
+        register(hub, KEYBOARD_KIND, 2, &log);
+        assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
+
+        // Menu closed: a key reaches the keyboard reading.
+        host.lock().unwrap().keys = vec![key(b'W')];
+        hub.poll();
+        let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
+        assert_eq!(count(r), 1);
+        release(r);
+
+        // Menu open: new keys never reach the title, and the held key is
+        // released rather than stuck down. The flag is process-global, so
+        // it is only true for the one poll below.
+        victory_gpu::set_menu_open(true);
+        host.lock().unwrap().keys = vec![key(b'W'), key(b'S')];
+        hub.poll();
+        victory_gpu::set_menu_open(false);
+        let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        assert_eq!(count(r), 0);
+        release(r);
+
+        // Menu closed again: the keys are visible on the next poll.
+        hub.poll();
+        let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        assert_eq!(count(r), 2);
+        release(r);
     }
 
     #[test]

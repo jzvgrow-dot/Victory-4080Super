@@ -61,6 +61,17 @@ pub mod frame;
 pub mod framegen;
 #[cfg(windows)]
 pub mod streamline;
+pub mod menu;
+#[cfg(windows)]
+pub use menu::{menu_open, set_menu_open};
+/// No menu off Windows: the title never sees one, so input is never
+/// suppressed there.
+#[cfg(not(windows))]
+pub fn menu_open() -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn set_menu_open(_open: bool) {}
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
