@@ -418,6 +418,11 @@ struct State {
 }
 
 #[derive(Default)]
+// Diagnostics-only counters: incremented inside gated blocks and read
+// only by the gated cadence log line. The struct itself is ungated
+// because the rates path resets it in every build; without the feature
+// its fields are never read, which clippy's -D warnings rejects.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 struct Cadence {
     prepare_seen: u64,
     no_swap_chain: u64,
