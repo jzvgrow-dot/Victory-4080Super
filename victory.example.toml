@@ -18,6 +18,11 @@ game_dir = 'D:\victory-data\game'
 # otherwise).   env: VICTORY_DLSS_DIR
 # dlss_dir = 'D:\victory-data\dlss-310.9.16'
 
+# NVIDIA's Streamline sl.interposer.dll + sl.common.dll + sl.dlss.dll
+# for Streamline DLSS instead of direct NGX (optional, experimental).
+# env: VICTORY_STREAMLINE_DIR
+# streamline_dir = 'D:\victory-data\streamline-2.14.16'
+
 # Derived data. Default: %LOCALAPPDATA%\victory\cache.   env: VICTORY_CACHE_DIR
 # cache_dir = 'D:\victory-data\cache'
 

@@ -259,6 +259,7 @@ macro_rules! once {
 mod dlss;
 pub mod native_framegen;
 mod resource_states;
+mod streamline;
 
 use resource_states::{Binding, SetupError, with_resource_states};
 
@@ -293,6 +294,18 @@ fn use_host_version(
 /// `NVSDK_NGX_PerfQuality_Value`. Why it cannot run, on failure.
 /// [`use_host_dir`] afterwards keeps FSR as the fallback of a context
 /// whose DLSS feature fails.
+/// Select Streamline DLSS with the run's quality mode, as an
+/// alternative to direct NGX DLSS below. The Streamline folder comes
+/// from `dir` when given, else `VICTORY_STREAMLINE_DIR`.
+pub fn use_streamline_sr(dir: Option<&Path>, quality: i32) -> Result<(), String> {
+    if dlss::active() || streamline::active() {
+        return Err("an upscaler is already serving the title".into());
+    }
+    let setup = streamline::start(dir, quality)?;
+    tracing::info!(%setup, "FidelityFX: Streamline DLSS serves the title's upscaler");
+    Ok(())
+}
+
 pub fn use_dlss(dir: Option<&Path>, logs: &Path, quality: i32) -> Result<(), String> {
     start_dlss(dir, logs, quality, None)
 }
@@ -321,15 +334,17 @@ fn start_dlss(
     Ok(())
 }
 
-/// Whether the host's FidelityFX, or DLSS, serves the title's.
+/// Whether the host's FidelityFX, DLSS, or Streamline DLSS serves the
+/// title's.
 pub fn serving() -> bool {
-    HOST.get().is_some() || dlss::active()
+    HOST.get().is_some() || dlss::active() || streamline::active()
 }
 
 /// Releases presentation and upscaling resources before the process ends.
 pub fn shut_down() {
     victory_gpu::framegen::shut_down();
     dlss::shut_down();
+    streamline::shut_down();
 }
 
 fn load(
@@ -701,6 +716,9 @@ fn query_on_host(host: &Host, context: *mut *mut c_void, desc: *mut Header) -> u
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if streamline::active() {
+        return streamline::dispatch(context, desc);
+    }
     if dlss::active() {
         return dlss::dispatch(context, desc);
     }

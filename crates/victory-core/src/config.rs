@@ -23,6 +23,9 @@ pub struct Config {
     /// Folder containing NVIDIA's `nvngx_dlss.dll` for the optional DLSS
     /// profile; without it the driver's own copy runs.
     pub dlss_dir: Option<PathBuf>,
+    /// Folder containing NVIDIA's Streamline `sl.interposer.dll` for the
+    /// optional Streamline DLSS profile; without it direct NGX DLSS runs.
+    pub streamline_dir: Option<PathBuf>,
     /// Root for all derived data. Always outside the repository.
     pub cache_dir: PathBuf,
     /// What titles write and must keep (persistent local storage). Never
@@ -48,6 +51,7 @@ struct FilePaths {
     fidelityfx_dir: Option<PathBuf>,
     ffx_fg_dir: Option<PathBuf>,
     dlss_dir: Option<PathBuf>,
+    streamline_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     #[serde(default)]
@@ -111,6 +115,7 @@ impl Config {
             fidelityfx_dir,
             ffx_fg_dir,
             dlss_dir: env_path("VICTORY_DLSS_DIR").or(file.dlss_dir),
+            streamline_dir: env_path("VICTORY_STREAMLINE_DIR").or(file.streamline_dir),
             cache_dir,
             data_dir,
             test_titles,

@@ -48,6 +48,24 @@ fn host_upscaler(cfg: &victory_core::Config, preset: fsr_4k::FsrPreset, dlss: bo
     use victory_hle::modules::fidelityfx;
     if dlss {
         let logs = cfg.cache_subdir("ngx")?;
+        // Streamline DLSS first when its folder is configured; direct
+        // NGX DLSS is the fallback, then FSR. Without the folder nothing
+        // changes for existing users.
+        if let Some(dir) = cfg.streamline_dir.as_deref() {
+            match fidelityfx::use_streamline_sr(Some(dir), preset.dlss_quality()) {
+                Ok(()) => {
+                    // FSR stands by for a context whose Streamline feature fails.
+                    if let Some(dir) = cfg.fidelityfx_dir.as_deref() {
+                        match fidelityfx::use_host_dir(dir) {
+                            Ok(version) => tracing::info!(version, "DLSS 4K: AMD FSR stands by"),
+                            Err(error) => tracing::warn!(%error, "DLSS 4K: no FSR to fall back on"),
+                        }
+                    }
+                    return Ok(true);
+                }
+                Err(error) => tracing::warn!(%error, "DLSS 4K: Streamline DLSS did not start"),
+            }
+        }
         match fidelityfx::use_dlss(cfg.dlss_dir.as_deref(), &logs, preset.dlss_quality()) {
             Ok(()) => {
                 // FSR stands by for a context whose DLSS feature fails.

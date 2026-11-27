@@ -142,6 +142,15 @@ fallback when it is missing. `VICTORY_DLSS_NO_UPDATE=1` uses the installed
 selection without an NGX update. [AMD FSR SDK](https://gpuopen.com/amd-fsr-sdk/) ·
 [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS)
 
+As an alternative to direct NGX DLSS, point `VICTORY_STREAMLINE_DIR` or
+`[paths].streamline_dir` at a folder with `sl.interposer.dll`,
+`sl.common.dll` and `sl.dlss.dll` (from [NVIDIA's Streamline SDK](https://github.com/NVIDIA-RTX/Streamline)).
+Streamline DLSS is tried first when its folder is configured, direct NGX
+next, then FSR. Note: the title's upscaling dispatch carries no camera
+matrices, so Streamline runs with identity matrices there — the desktop
+recorded-video A/B against direct NGX decides whether that is visually
+correct, so treat this option as experimental until that check lands.
+
 For 2× Series S frame generation, pass `-FrameGen` (`VICTORY_FRAMEGEN=1`).
 Point `VICTORY_FFX_FG_DIR` or `[paths].ffx_fg_dir` at the SDK 2.4.0
 `Kits/FidelityFX/signedbin` folder with `amd_fidelityfx_loader_dx12.dll`
