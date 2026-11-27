@@ -30,11 +30,19 @@ mod texlate;
 #[cfg(windows)]
 mod texstore;
 #[cfg(windows)]
+// Diagnostics tooling compiled into normal builds for the panel's
+// handful of reads (copystat::peek, replay::record::unrecorded); the
+// rest of the module is intentionally unused without the feature, and
+// clippy's -D warnings would otherwise fail the build on it.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
 #[cfg(windows)]
+// Same as `capture` above: only copystat::peek (and its C enum) is read
+// by the panel in a normal build.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
@@ -85,6 +93,9 @@ mod primitive;
 pub mod query;
 pub mod queue;
 #[cfg(windows)]
+// Same as `capture` above: only replay::record::unrecorded is read by
+// the panel in a normal build.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub mod replay;
 #[cfg(windows)]
 mod residency;
