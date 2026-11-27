@@ -3286,8 +3286,9 @@ struct Line {
     /// A settle has taken the line and is not done: a signal still goes
     /// behind it.
     settling: bool,
-    /// Something was settled away from a queue's own calls: the helper
-    /// thread looks at what queues hold.
+    /// Something was settled away from a queue's own calls, or `send_late`
+    /// left landed lists past `bury_lag`: the helper thread recycles landed
+    /// lists and looks at what queues hold.
     poke: bool,
     /// Host lists of settled flights, reset and given back outside the
     /// submission lock ([`land`]: a settle may run under a caller's own
@@ -3999,6 +4000,10 @@ mod landed_tests {
     }
 }
 
+/// Whether `victory-late-wait` is alive and serving `line.poke` requests so
+/// `send_late` can offload `land()` off the submitting thread.
+static LATE_HELPER_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
 /// at the next call that settles, and a title thread that polls such a
@@ -4014,6 +4019,7 @@ fn late_helper() {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
         return;
     };
+    LATE_HELPER_LIVE.store(true, Ordering::Release);
     loop {
         let target = {
             let mut line = line();
@@ -6088,8 +6094,23 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        if LATE_HELPER_LIVE.load(Ordering::Acquire) {
+            let wake = {
+                let mut line = line();
+                if line.landed.len() > bury_lag() as usize {
+                    line.poke = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if wake {
+                LINE_MOVED.notify_one();
+            }
+        } else {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
