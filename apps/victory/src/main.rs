@@ -15,6 +15,13 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
+// One frame-generation provider per build: the two providers fight over
+// the same swap chain and present path, so building both is an error,
+// not a fallback. CI tests each provider separately (see .github/workflows/ci.yml);
+// `--all-features` would enable both and trip this on purpose.
+#[cfg(all(feature = "fg-dlssg", feature = "fg-ffx"))]
+compile_error!("only one frame-generation provider may be enabled: fg-dlssg or fg-ffx, not both");
+
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 

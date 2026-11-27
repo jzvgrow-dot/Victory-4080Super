@@ -6,7 +6,7 @@
 # -NoPanel      without the performance panel (on by default, F3 hides it while playing)
 # -SkipShaders  start even when the shader cache is cold (otherwise every shader is translated first)
 # -Console      series-x (the default) or series-s: the console the title takes this PC for
-# -FrameGen     AMD frame generation
+# -FrameGen     frame generation with the compiled-in provider (AMD FFX in the default build; DLSS-G in a fg-dlssg build)
 # -Fsr / -Dlss  PC upscaling in Series S (quality, balanced or performance)
 # -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance)
 # -Dlss4K       NVIDIA DLSS at 3840x2160 (quality, balanced or performance); FSR if it cannot start

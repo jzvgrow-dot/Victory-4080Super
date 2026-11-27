@@ -142,12 +142,16 @@ fallback when it is missing. `VICTORY_DLSS_NO_UPDATE=1` uses the installed
 selection without an NGX update. [AMD FSR SDK](https://gpuopen.com/amd-fsr-sdk/) ·
 [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS)
 
-For 2× Series S frame generation, pass `-FrameGen`. Point
-`VICTORY_FFX_FG_DIR` or `[paths].ffx_fg_dir` at the SDK 2.4.0
+For 2× Series S frame generation, pass `-FrameGen` (`VICTORY_FRAMEGEN=1`).
+Point `VICTORY_FFX_FG_DIR` or `[paths].ffx_fg_dir` at the SDK 2.4.0
 `Kits/FidelityFX/signedbin` folder with `amd_fidelityfx_loader_dx12.dll`
 and `amd_fidelityfx_framegeneration_dx12.dll`. If neither is set, the FSR
 upscaler folder is used. This uses AMD's analytical
-3.1.6 frame generation provider. The launch below uses DLSS on an RTX card.
+3.1.6 frame generation provider. The provider is chosen at build time:
+the default build generates frames with AMD FFX; a `fg-dlssg` build uses
+Streamline DLSS-G instead, and the two can never be built together.
+`VICTORY_DLSS` is separate — it names the super-resolution preset, not
+frame generation. The launch below uses DLSS on an RTX card.
 
 ```powershell
 $env:VICTORY_FFX_FG_DIR = '<SDK signedbin>'

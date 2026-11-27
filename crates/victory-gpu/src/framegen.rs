@@ -214,10 +214,24 @@ struct Api {
     dispatch: Call,
 }
 
+/// Whether frame generation is requested with the compiled-in provider:
+/// `VICTORY_FRAMEGEN=1` enables it, and the provider is the one this
+/// build selected (`fg-ffx` today; `fg-dlssg` once its provider lands).
+/// `VICTORY_DLSS` is separate — it names the super-resolution preset
+/// (quality/balanced/performance), not frame generation.
+#[cfg(feature = "fg-ffx")]
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     !STOPPED.load(Ordering::Acquire)
         && *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1"))
+}
+
+/// No frame-generation provider is compiled into this build (a `fg-dlssg`
+/// build before its provider lands, in step 6): nothing can be requested,
+/// and the FFX entry points below stay dormant behind this gate.
+#[cfg(not(feature = "fg-ffx"))]
+pub fn requested() -> bool {
+    false
 }
 
 /// Configure the provider directory before the first swap chain or SDK call.

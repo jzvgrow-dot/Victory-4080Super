@@ -28,6 +28,14 @@ tempfile.workspace = true
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 mimalloc = ["dep:mimalloc"]
+# The frame-generation provider compiled into this build. FFX is the only
+# one so far; `fg-dlssg` (Streamline DLSS-G) is declared here too, not in
+# victory-hle, because its code (streamline.rs, steps 5-6) must live in
+# this crate: the present path in host.rs cannot call into victory-hle
+# (the dependency runs the other way). The `victory` binary selects one,
+# never both.
+fg-ffx = []
+fg-dlssg = []
 
 [lints]
 workspace = true
