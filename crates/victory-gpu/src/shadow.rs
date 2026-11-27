@@ -2190,6 +2190,10 @@ fn for_pieces_of(from: usize, to: usize, mut f: impl FnMut(usize, usize)) {
 /// the world's big heap is 100-170 MB per submission, 2-4 GB a frame, and
 /// one thread copies some 8 GB/s.
 ///
+/// The copy runs on the "victory-under" pool ([`crate::land::each_under`]):
+/// never call this from a worker of that same pool — `Pool::each` holds its
+/// turn for the whole call, so a nested call on the same pool waits forever.
+///
 /// # Safety
 /// Both ranges are valid for `len` bytes and do not overlap.
 unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
@@ -2201,15 +2205,11 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
         return;
     }
     let (src, dst, each) = (src as usize, dst as usize, len.div_ceil(threads));
-    std::thread::scope(|s| {
-        for i in 0..threads {
-            let at = (i * each).min(len);
-            let n = each.min(len - at);
-            s.spawn(move || {
-                // SAFETY: a part of the caller's ranges.
-                unsafe { std::ptr::copy_nonoverlapping((src + at) as *const u8, (dst + at) as *mut u8, n) };
-            });
-        }
+    crate::land::each_under(threads, &|i| {
+        let at = (i * each).min(len);
+        let n = each.min(len - at);
+        // SAFETY: a part of the caller's ranges.
+        unsafe { std::ptr::copy_nonoverlapping((src + at) as *const u8, (dst + at) as *mut u8, n) };
     });
 }
 
@@ -4783,21 +4783,21 @@ impl Shadow {
             at.saturating_sub((start + at) % PIECE).max(from)
         };
         let scan = &scan;
-        std::thread::scope(|s| {
-            let parts: Vec<_> = (0..threads)
-                .map(|i| {
-                    let (a, b) = (cut(i), cut(i + 1));
-                    s.spawn(move || scan(a, b))
-                })
-                .collect();
-            parts
-                .into_iter()
-                .flat_map(|part| match part.join() {
-                    Ok(found) => found,
-                    Err(panic) => std::panic::resume_unwind(panic),
-                })
-                .collect()
-        })
+        let parts: Vec<std::sync::Mutex<Vec<(usize, usize)>>> =
+            (0..threads).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        // On the "victory-under" pool: never call differing() from a worker
+        // of that same pool (Pool::each holds its turn for the whole call).
+        // A panic in a part still fails the call, via Pool::each's assert,
+        // rather than resuming the original panic.
+        crate::land::each_under(threads, &|i| {
+            let (a, b) = (cut(i), cut(i + 1));
+            let found = scan(a, b);
+            *parts[i].lock().unwrap_or_else(|e| e.into_inner()) = found;
+        });
+        parts
+            .into_iter()
+            .flat_map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .collect()
     }
 
     /// After [`Shadow::copy_back`] of a submission's ranges: every submitted
