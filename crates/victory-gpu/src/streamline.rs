@@ -71,7 +71,7 @@ const LOG_LEVEL_DEFAULT: u32 = 1;
 const RENDER_API_D3D12: u32 = 1;
 const ENGINE_CUSTOM: u32 = 0;
 // `sl::INVALID_FLOAT` (3.402823466e38), used for unknown camera values.
-const INVALID_FLOAT: f32 = 3.4028234663852886e38;
+const INVALID_FLOAT: f32 = f32::MAX;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -361,6 +361,9 @@ struct Api {
     evaluate_feature: SlEvaluateFeature,
     set_tag_for_frame: SlSetTagForFrame,
     set_constants: SlSetConstants,
+    /// Read by step 6 (DLSS-G entry-point resolution); step 5 only
+    /// stores it after resolving the DLSS functions once at load.
+    #[allow(dead_code)]
     get_feature_function: SlGetFeatureFunction,
     get_new_frame_token: SlGetNewFrameToken,
     set_d3d_device: SlSetD3dDevice,
@@ -612,7 +615,7 @@ pub fn start_sr(quality: i32) -> Result<String, String> {
         return Err(format!("slInit failed: {result}"));
     }
     // SAFETY: a live D3D12 device.
-    let result = unsafe { (api.set_d3d_device)(device.as_raw() as *mut c_void) };
+    let result = unsafe { (api.set_d3d_device)(device.as_raw()) };
     if result != RESULT_OK {
         return Err(format!("slSetD3DDevice failed: {result}"));
     }
@@ -651,11 +654,9 @@ pub fn shutdown_sr() {
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .is_some();
-    if was_started {
-        if let Some(api) = api() {
-            // SAFETY: Streamline was started by `start_sr`.
-            let _ = unsafe { (api.shutdown)() };
-        }
+    if was_started && let Some(api) = api() {
+        // SAFETY: Streamline was started by `start_sr`.
+        let _ = unsafe { (api.shutdown)() };
     }
 }
 
