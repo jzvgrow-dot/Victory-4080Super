@@ -296,12 +296,15 @@ fn use_host_version(
 /// whose DLSS feature fails.
 /// Select Streamline DLSS with the run's quality mode, as an
 /// alternative to direct NGX DLSS below. The Streamline folder comes
-/// from `dir` when given, else `VICTORY_STREAMLINE_DIR`.
-pub fn use_streamline_sr(dir: Option<&Path>, quality: i32) -> Result<(), String> {
+/// from `dir` when given, else `VICTORY_STREAMLINE_DIR`. `fg` is true
+/// when the run also wants frame generation (a `fg-dlssg` build with
+/// `VICTORY_FRAMEGEN=1`): the FG features load with SR so `start_fg`
+/// can arm them later, at swap-chain time.
+pub fn use_streamline_sr(dir: Option<&Path>, quality: i32, fg: bool) -> Result<(), String> {
     if dlss::active() || streamline::active() {
         return Err("an upscaler is already serving the title".into());
     }
-    let setup = streamline::start(dir, quality)?;
+    let setup = streamline::start(dir, quality, fg)?;
     tracing::info!(%setup, "FidelityFX: Streamline DLSS serves the title's upscaler");
     Ok(())
 }

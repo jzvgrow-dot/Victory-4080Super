@@ -226,12 +226,23 @@ pub fn requested() -> bool {
         && *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1"))
 }
 
-/// No frame-generation provider is compiled into this build (a `fg-dlssg`
-/// build before its provider lands, in step 6): nothing can be requested,
-/// and the FFX entry points below stay dormant behind this gate.
-#[cfg(not(feature = "fg-ffx"))]
+/// No frame-generation provider is compiled into this build (neither
+/// `fg-ffx` nor `fg-dlssg`): nothing can be requested, and the entry
+/// points below stay dormant behind this gate.
+#[cfg(all(not(feature = "fg-ffx"), not(feature = "fg-dlssg")))]
 pub fn requested() -> bool {
     false
+}
+
+/// The Streamline provider (`fg-dlssg` build): `VICTORY_FRAMEGEN=1`
+/// enables DLSS-G frame generation, routed through
+/// `streamline::present_fg`. Same env var as the FFX arm — the provider
+/// is the one the build compiled in.
+#[cfg(all(feature = "fg-dlssg", not(feature = "fg-ffx")))]
+pub fn requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !STOPPED.load(Ordering::Acquire)
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1"))
 }
 
 /// Configure the provider directory before the first swap chain or SDK call.
@@ -476,6 +487,27 @@ pub(crate) fn swap_chain(
     device: &ID3D12Device,
     frame: u64,
 ) -> Option<IDXGISwapChain3> {
+    // The Streamline provider has no proxy swap chain: the interposer
+    // intercepts Present on the real one. Arm FG (slInit + feature
+    // loads + Reflex) and hand back the plain chain, so the presenter
+    // routes its presents through `present`'s Streamline arm. A
+    // failure here means FG stays off and the host falls back to its
+    // own plain chain.
+    #[cfg(feature = "fg-dlssg")]
+    {
+        match crate::streamline::start_fg() {
+            Ok(setup) => tracing::info!("frame generation: {setup}"),
+            Err(reason) => {
+                tracing::warn!(%reason, "frame generation: Streamline FG unavailable");
+                return None;
+            }
+        }
+        // SAFETY: the factory, queue and description are the
+        // presenter's own, as in the host's fallback path.
+        return unsafe { factory.CreateSwapChainForHwnd(queue, hwnd, desc, None, None) }
+            .ok()
+            .and_then(|chain| chain.cast::<IDXGISwapChain3>().ok());
+    }
     let api = api()?;
     let format = surface_format(desc.Format.0)?;
     let _sdk = SDK.lock().unwrap_or_else(|e| e.into_inner());
@@ -936,6 +968,16 @@ fn register_ui(api: &Api, state: &mut State, ui: Option<&ID3D12Resource>) -> boo
 }
 
 pub(crate) fn set_ui(ui: Option<&ID3D12Resource>) -> bool {
+    // The Streamline provider has no separate UI plane: the panel and
+    // game UI ride inside the colour buffer and are interpolated with
+    // the frame, so there is nothing to register — generation can
+    // proceed whenever the host asks. (The desktop A/B decides whether
+    // that smears the UI enough to matter.)
+    #[cfg(feature = "fg-dlssg")]
+    {
+        let _ = ui;
+        return true;
+    }
     let _sdk = SDK.lock().unwrap_or_else(|e| e.into_inner());
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     api().is_some_and(|api| register_ui(api, &mut state, ui))
@@ -947,6 +989,13 @@ pub(crate) fn present(
     token: Option<u64>,
     allow_generation: bool,
 ) -> HRESULT {
+    // The Streamline provider: no FFX state exists in this build, so
+    // the whole FFX flow below is skipped and the present goes through
+    // the DLSS-G hook (tags, Reflex markers, Present).
+    #[cfg(feature = "fg-dlssg")]
+    {
+        return crate::streamline::present_fg(swap_chain, frame, token, allow_generation);
+    }
     let _sdk = SDK.lock().unwrap_or_else(|e| e.into_inner());
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let (enabled, disable) = match state.prepared.take() {

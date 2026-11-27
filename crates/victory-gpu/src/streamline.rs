@@ -32,7 +32,8 @@ use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
-use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, IDXGISwapChain3};
+use windows::core::{HRESULT, Interface};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
     LoadLibraryExW,
@@ -42,7 +43,6 @@ use windows_sys::Win32::System::LibraryLoader::{
 const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
 // `sl::kFeatureDLSS` / `sl::kFeatureDLSS_G` (sl_core_types.h).
 const FEATURE_DLSS: u32 = 0;
-#[allow(dead_code)]
 const FEATURE_DLSS_G: u32 = 1000;
 // `sl::Result::eOk` is the first enumerator.
 const RESULT_OK: u32 = 0;
@@ -353,6 +353,157 @@ type SlDlssGetOptimalSettings =
 type SlDlssSetOptions =
     unsafe extern "C" fn(*const ViewportHandle, *const DlssOptions) -> u32;
 
+// Step 6: DLSS-G frame generation + Reflex (sl_dlss_g.h, sl_reflex.h,
+// sl_pcl.h). All three features resolve lazily in `start_fg`, never in
+// `load_api`, so a folder without the FG plugins still serves SR.
+
+/// `sl::kFeatureReflex` / `sl::kFeaturePCL` (sl_core_types.h).
+#[cfg(feature = "fg-dlssg")]
+const FEATURE_REFLEX: u32 = 3;
+#[cfg(feature = "fg-dlssg")]
+const FEATURE_PCL: u32 = 4;
+
+/// `sl::ReflexMode::eLowLatency` = 1 (eOff = 0, eLowLatencyWithBoost = 2).
+#[cfg(feature = "fg-dlssg")]
+const REFLEX_MODE_LOW_LATENCY: u32 = 1;
+/// `sl::DLSSGMode::eOn` = 1 (eOff = 0, eAuto = 2, eDynamic = 3).
+#[cfg(feature = "fg-dlssg")]
+const DLSSG_MODE_ON: u32 = 1;
+/// `sl::PCLMarker::ePresentStart` = 4, `ePresentEnd` = 5 (sl_pcl.h).
+#[cfg(feature = "fg-dlssg")]
+const PCL_PRESENT_START: u32 = 4;
+#[cfg(feature = "fg-dlssg")]
+const PCL_PRESENT_END: u32 = 5;
+/// `sl::DLSSGStatus::eFailReflexNotDetectedAtRuntime` = 1 << 1.
+#[cfg(feature = "fg-dlssg")]
+const DLSSG_STATUS_FAIL_REFLEX: u32 = 1 << 1;
+
+#[cfg(feature = "fg-dlssg")]
+const REFLEX_OPTIONS_GUID: StructType = StructType {
+    data1: 0xf03af81a,
+    data2: 0x6d0b,
+    data3: 0x4902,
+    data4: [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34],
+};
+
+/// `sl::ReflexOptions`, version 1 (sl_reflex.h). Only low-latency mode
+/// is used: no frame cap (`frame_limit_us` 0), no marker optimisation,
+/// no hot-key, no PCL-stats thread.
+#[repr(C)]
+#[cfg(feature = "fg-dlssg")]
+struct ReflexOptions {
+    base: Base,
+    mode: u32,
+    frame_limit_us: u32,
+    use_markers_to_optimize: bool,
+    virtual_key: u16,
+    id_thread: u32,
+}
+
+#[cfg(feature = "fg-dlssg")]
+const DLSSG_OPTIONS_GUID: StructType = StructType {
+    data1: 0xfac5f1cb,
+    data2: 0x2dfd,
+    data3: 0x4f36,
+    data4: [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5],
+};
+
+/// `sl::DLSSGOptions`, version 5 (sl_dlss_g.h). Field order is the
+/// header's; `#[repr(C)]` supplies the same padding. The queue
+/// parallelism stays `eBlockPresentingClientQueue` (0), the only mode
+/// D3D supports — the client never has to wait on the FG fence itself.
+/// `on_error_callback` stays null: API errors surface through
+/// `DLSSGState::status` instead.
+#[repr(C)]
+#[cfg(feature = "fg-dlssg")]
+struct DlssGOptions {
+    base: Base,
+    mode: u32,
+    num_frames_to_generate: u32,
+    flags: u32,
+    dynamic_res_width: u32,
+    dynamic_res_height: u32,
+    num_back_buffers: u32,
+    mvec_depth_width: u32,
+    mvec_depth_height: u32,
+    color_width: u32,
+    color_height: u32,
+    color_buffer_format: u32,
+    mvec_buffer_format: u32,
+    depth_buffer_format: u32,
+    hud_less_buffer_format: u32,
+    ui_buffer_format: u32,
+    on_error_callback: *const c_void,
+    b_reserved15: u8,
+    queue_parallelism_mode: u32,
+    enable_user_interface_recomposition: u8,
+    dynamic_target_frame_rate: f32,
+}
+
+#[cfg(feature = "fg-dlssg")]
+const DLSSG_STATE_GUID: StructType = StructType {
+    data1: 0xcc8ac8e1,
+    data2: 0xa179,
+    data3: 0x44f5,
+    data4: [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61],
+};
+
+/// `sl::DLSSGState`, version 4 (sl_dlss_g.h). Read on the present
+/// thread after Present: `status` carries the Reflex failure bit,
+/// `num_frames_to_generate_max` carries the 2x cap (1 on Ada, 5 on
+/// RTX 50), `num_frames_actually_presented` is the FG telemetry.
+#[repr(C)]
+#[cfg(feature = "fg-dlssg")]
+struct DlssGState {
+    base: Base,
+    estimated_vram_usage_in_bytes: u64,
+    status: u32,
+    min_width_or_height: u32,
+    num_frames_actually_presented: u32,
+    num_frames_to_generate_max: u32,
+    b_reserved4: u8,
+    b_is_vsync_support_available: u8,
+    inputs_processing_completion_fence: *mut c_void,
+    last_present_inputs_processing_completion_fence_value: u64,
+    b_is_dynamic_mfg_supported: u8,
+}
+
+#[cfg(feature = "fg-dlssg")]
+type SlDlssGGetState = unsafe extern "C" fn(
+    *const ViewportHandle,
+    *mut DlssGState,
+    *const DlssGOptions,
+) -> u32;
+#[cfg(feature = "fg-dlssg")]
+type SlDlssGSetOptions =
+    unsafe extern "C" fn(*const ViewportHandle, *const DlssGOptions) -> u32;
+#[cfg(feature = "fg-dlssg")]
+type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> u32;
+#[cfg(feature = "fg-dlssg")]
+type SlReflexSleep = unsafe extern "C" fn(*const c_void) -> u32;
+#[cfg(feature = "fg-dlssg")]
+type SlPclSetMarker = unsafe extern "C" fn(u32, *const c_void) -> u32;
+
+/// The frame-generation entry points, resolved in `start_fg` after the
+/// FG features are loaded. Resolving them in `load_api` would fail an
+/// SR-only run whose folder has no FG plugins.
+#[cfg(feature = "fg-dlssg")]
+struct FgApi {
+    dlss_g_get_state: SlDlssGGetState,
+    dlss_g_set_options: SlDlssGSetOptions,
+    reflex_set_options: SlReflexSetOptions,
+    reflex_sleep: SlReflexSleep,
+    pcl_set_marker: SlPclSetMarker,
+}
+
+/// Clamp the frames to generate to the device cap: 2x means at most one
+/// generated frame per real frame, and a device that reports a max of 0
+/// generates none. Pure, so the unit test pins it.
+#[cfg(feature = "fg-dlssg")]
+fn clamp_frames(requested: u32, max: u32) -> u32 {
+    requested.min(1).min(max)
+}
+
 struct Api {
     init: SlInit,
     shutdown: SlShutdown,
@@ -526,9 +677,11 @@ const FORMAT_R32G32B32A32_FLOAT: i32 = 2;
 
 /// One title resource for an SR dispatch: the raw `ID3D12Resource*`
 /// and its D3D12 state, exactly as the upscaling dispatch carries them.
+#[derive(Clone, Copy)]
 pub struct SrResource {
     pub ptr: *mut c_void,
     pub state: u32,
+}
 }
 
 /// Everything one DLSS SR evaluation needs, built from the title's
@@ -556,29 +709,70 @@ struct SrState {
     options_set_for: Option<([u32; 2], u32)>,
 }
 
-static SR: std::sync::Mutex<Option<SrState>> = std::sync::Mutex::new(None);
-
-/// Whether Streamline SR has started (the dispatch routes here then).
-pub fn active() -> bool {
-    SR.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+/// The dispatch-to-present handoff for frame generation: the last SR
+/// dispatch's Streamline frame token (it carries the frame index the
+/// Reflex markers and the constants must agree on), its resources, and
+/// its sizes. Written by `evaluate_sr` on every successful dispatch,
+/// read by `present_fg`. The resources are title resources alive for
+/// the frame; the tags built from them at present time are fresh.
+#[cfg(feature = "fg-dlssg")]
+#[derive(Clone, Copy)]
+struct LastDispatch {
+    token: *mut c_void,
+    resources: [SrResource; 7],
+    render_size: [u32; 2],
+    upscale_size: [u32; 2],
 }
 
-/// Start Streamline DLSS SR: load the interposer, `slInit` with DLSS
-/// as the only feature to load, register the device, check support
-/// against the adapter LUID, and load the feature. `quality` is the
-/// run's DLSS quality (0 performance, 1 balanced, 2 quality — the same
-/// values `FsrPreset::dlss_quality` returns). Frame generation is not
-/// started here; that is step 6.
-pub fn start_sr(quality: i32) -> Result<String, String> {
-    if SR.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-        return Err("Streamline DLSS already initialized".into());
+#[cfg(feature = "fg-dlssg")]
+static LAST: std::sync::Mutex<Option<LastDispatch>> = std::sync::Mutex::new(None);
+
+/// Frame-generation state, armed by `start_fg`.
+#[cfg(feature = "fg-dlssg")]
+struct FgState {
+    /// (colour size, motion-vector size, mode) the DLSS-G options were
+    /// last set for.
+    options_set_for: Option<([u32; 2], [u32; 2], u32)>,
+    /// Frames DLSS-G actually presented since the last state read.
+    frames_generated: u64,
+    /// Whether the Reflex failure bit has been logged once already.
+    reflex_failure_logged: bool,
+    /// Whether a tagging failure has been logged once already.
+    tag_failure_logged: bool,
+}
+
+#[cfg(feature = "fg-dlssg")]
+static FG: std::sync::Mutex<Option<FgState>> = std::sync::Mutex::new(None);
+
+/// Whether Streamline frame generation is armed (the present hook
+/// routes here then).
+#[cfg(feature = "fg-dlssg")]
+pub(crate) fn fg_active() -> bool {
+    FG.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Whether `slInit` ran, and with the frame-generation features or
+/// not. `slInit` runs once per process: the first caller fixes the
+/// feature set, so a later caller that needs FG when init ran without
+/// it fails instead of silently running without Reflex.
+static INIT: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// Run `slInit` (once) and register the D3D12 device. `fg` adds
+/// DLSS-G, Reflex and PCL to the features to load; without it only
+/// DLSS loads. Called by `start_sr` and by `start_fg`, whichever
+/// runs first — the startup order is `start_sr` first (run.rs picks
+/// the upscaler before the first swap chain), so the flag comes from
+/// there in the normal flow.
+fn ensure_init(fg: bool) -> Result<(), String> {
+    let mut init = INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(with_fg) = *init {
+        if fg && !with_fg {
+            return Err(
+                "Streamline was started without frame generation; restart with VICTORY_FRAMEGEN=1".into(),
+            );
+        }
+        return Ok(());
     }
-    let mode = match quality {
-        0 => DLSS_MODE_MAX_PERFORMANCE,
-        1 => DLSS_MODE_BALANCED,
-        2 => DLSS_MODE_MAX_QUALITY,
-        _ => return Err(format!("Streamline DLSS quality {quality}: expected 0, 1 or 2")),
-    };
     let api = api().ok_or("Streamline loader unavailable")?;
     let dir = dir().ok_or("set VICTORY_STREAMLINE_DIR to the Streamline SDK folder")?;
     let device = crate::external::host_device().ok_or("there is no host GPU")?;
@@ -589,7 +783,11 @@ pub fn start_sr(quality: i32) -> Result<String, String> {
         .chain([0])
         .collect();
     let paths = [wide.as_ptr()];
-    let features = [FEATURE_DLSS];
+    let features: &[u32] = if fg {
+        &[FEATURE_DLSS, FEATURE_DLSS_G, FEATURE_REFLEX, FEATURE_PCL]
+    } else {
+        &[FEATURE_DLSS]
+    };
     let prefs = Preferences {
         base: Base::new(PREFERENCES_GUID, 1),
         show_console: false,
@@ -602,7 +800,7 @@ pub fn start_sr(quality: i32) -> Result<String, String> {
         log_message_callback: null(),
         flags: PREFERENCE_FLAGS,
         features_to_load: features.as_ptr(),
-        num_features_to_load: 1,
+        num_features_to_load: features.len() as u32,
         application_id: 0,
         engine: ENGINE_CUSTOM,
         engine_version: null(),
@@ -619,6 +817,52 @@ pub fn start_sr(quality: i32) -> Result<String, String> {
     if result != RESULT_OK {
         return Err(format!("slSetD3DDevice failed: {result}"));
     }
+    *init = Some(fg);
+    Ok(())
+}
+
+/// `slShutdown`, once, shared by the SR and FG shutdown paths: the
+/// first one to run does the shutdown, the other just drops its state.
+static SL_SHUT_DOWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn shutdown_sl() {
+    if !SL_SHUT_DOWN.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        if let Some(api) = api() {
+            // SAFETY: Streamline was started by `ensure_init`.
+            let _ = unsafe { (api.shutdown)() };
+        }
+    }
+}
+
+static SR: std::sync::Mutex<Option<SrState>> = std::sync::Mutex::new(None);
+
+/// Whether Streamline SR has started (the dispatch routes here then).
+pub fn active() -> bool {
+    SR.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Start Streamline DLSS SR: `slInit` with DLSS as the only feature to
+/// load (plus DLSS-G, Reflex and PCL when `fg` is true), register the
+/// device, check support against the adapter LUID, and load the
+/// feature. `quality` is the run's DLSS quality (0 performance, 1
+/// balanced, 2 quality — the same values `FsrPreset::dlss_quality`
+/// returns). Frame generation itself is armed by `start_fg`, called
+/// from the swap-chain creation once a swap chain exists.
+pub fn start_sr(quality: i32, fg: bool) -> Result<String, String> {
+    if SR.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return Err("Streamline DLSS already initialized".into());
+    }
+    let mode = match quality {
+        0 => DLSS_MODE_MAX_PERFORMANCE,
+        1 => DLSS_MODE_BALANCED,
+        2 => DLSS_MODE_MAX_QUALITY,
+        _ => return Err(format!("Streamline DLSS quality {quality}: expected 0, 1 or 2")),
+    };
+    let api = api().ok_or("Streamline loader unavailable")?;
+    let dir = dir().ok_or("set VICTORY_STREAMLINE_DIR to the Streamline SDK folder")?;
+    ensure_init(fg)?;
+    let device = crate::external::host_device().ok_or("there is no host GPU")?;
     let luid = adapter_luid(&device);
     let adapter = AdapterInfo {
         base: Base::new(ADAPTER_INFO_GUID, 1),
@@ -646,18 +890,334 @@ pub fn start_sr(quality: i32) -> Result<String, String> {
     ))
 }
 
-/// Stop Streamline SR: `slShutdown` and drop the state. DLSS SR stops
-/// serving the title's upscaler after this; the HLE falls back.
+/// Stop Streamline SR: drop the state and `slShutdown` (once — the FG
+/// path shares it). DLSS SR stops serving the title's upscaler after
+/// this; the HLE falls back.
 pub fn shutdown_sr() {
     let was_started = SR
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .is_some();
-    if was_started && let Some(api) = api() {
-        // SAFETY: Streamline was started by `start_sr`.
-        let _ = unsafe { (api.shutdown)() };
+    if was_started {
+        shutdown_sl();
     }
+}
+
+/// Resolve the frame-generation entry points after the FG features are
+/// loaded. Runs once; a failure means the FG plugins are missing and
+/// frame generation stays off (SR is unaffected).
+#[cfg(feature = "fg-dlssg")]
+fn fg_api() -> Option<&'static FgApi> {
+    static FG_API: OnceLock<Option<FgApi>> = OnceLock::new();
+    FG_API
+        .get_or_init(|| {
+            let api = api()?;
+            let mut get_state = null_mut();
+            let mut set_options = null_mut();
+            let mut reflex_set_options = null_mut();
+            let mut reflex_sleep = null_mut();
+            let mut pcl_set_marker = null_mut();
+            let resolve = |feature: u32, name: &std::ffi::CStr, out: &mut *mut c_void| unsafe {
+                (api.get_feature_function)(feature, name.as_ptr(), out) == RESULT_OK
+                    && !out.is_null()
+            };
+            // SAFETY: the feature functions are resolved from the loaded
+            // interposer, and their signatures are the header's
+            // (sl_dlss_g.h, sl_reflex.h, sl_pcl.h).
+            unsafe {
+                if !resolve(FEATURE_DLSS_G, c"slDLSSGGetState", &mut get_state)
+                    || !resolve(FEATURE_DLSS_G, c"slDLSSGSetOptions", &mut set_options)
+                    || !resolve(FEATURE_REFLEX, c"slReflexSetOptions", &mut reflex_set_options)
+                    || !resolve(FEATURE_REFLEX, c"slReflexSleep", &mut reflex_sleep)
+                    || !resolve(FEATURE_PCL, c"slPCLSetMarker", &mut pcl_set_marker)
+                {
+                    tracing::warn!(
+                        "Streamline: a frame-generation entry point is missing; FG stays off"
+                    );
+                    return None;
+                }
+                Some(FgApi {
+                    dlss_g_get_state: std::mem::transmute::<*const c_void, SlDlssGGetState>(
+                        get_state,
+                    ),
+                    dlss_g_set_options: std::mem::transmute::<
+                        *const c_void,
+                        SlDlssGSetOptions,
+                    >(set_options),
+                    reflex_set_options: std::mem::transmute::<
+                        *const c_void,
+                        SlReflexSetOptions,
+                    >(reflex_set_options),
+                    reflex_sleep: std::mem::transmute::<*const c_void, SlReflexSleep>(
+                        reflex_sleep,
+                    ),
+                    pcl_set_marker: std::mem::transmute::<*const c_void, SlPclSetMarker>(
+                        pcl_set_marker,
+                    ),
+                })
+            }
+        })
+        .as_ref()
+}
+
+/// Arm Streamline frame generation: `slInit` with the FG features (a
+/// no-op when `start_sr` already ran with `fg`), load DLSS-G, Reflex
+/// and PCL, and turn Reflex low-latency mode on. Called from the
+/// swap-chain creation, once a swap chain exists. The DLSS-G options
+/// themselves are set lazily on the first present, when the last
+/// dispatch's sizes are known.
+#[cfg(feature = "fg-dlssg")]
+pub(crate) fn start_fg() -> Result<String, String> {
+    if FG.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return Err("Streamline frame generation already started".into());
+    }
+    let api = api().ok_or("Streamline loader unavailable")?;
+    ensure_init(true)?;
+    for (feature, name) in [
+        (FEATURE_DLSS_G, "DLSS-G"),
+        (FEATURE_REFLEX, "Reflex"),
+        (FEATURE_PCL, "PCL"),
+    ] {
+        // SAFETY: the feature is supported once its plugin loaded.
+        let result = unsafe { (api.set_feature_loaded)(feature, true) };
+        if result != RESULT_OK {
+            return Err(format!("slSetFeatureLoaded({name}) failed: {result}"));
+        }
+    }
+    let fg = fg_api().ok_or("Streamline frame-generation entry points unavailable")?;
+    let options = ReflexOptions {
+        base: Base::new(REFLEX_OPTIONS_GUID, 1),
+        mode: REFLEX_MODE_LOW_LATENCY,
+        frame_limit_us: 0,
+        use_markers_to_optimize: false,
+        virtual_key: 0,
+        id_thread: 0,
+    };
+    // SAFETY: the options are complete; Reflex is loaded.
+    let result = unsafe { (fg.reflex_set_options)(&options) };
+    if result != RESULT_OK {
+        return Err(format!("slReflexSetOptions failed: {result}"));
+    }
+    *FG.lock().unwrap_or_else(|e| e.into_inner()) = Some(FgState {
+        options_set_for: None,
+        frames_generated: 0,
+        reflex_failure_logged: false,
+        tag_failure_logged: false,
+    });
+    Ok("Streamline DLSS-G 2x (Reflex low-latency)".into())
+}
+
+/// Stop Streamline frame generation: drop the FG state. `slShutdown`
+/// runs here only when SR never started — otherwise the SR shutdown
+/// owns it.
+#[cfg(feature = "fg-dlssg")]
+pub fn shutdown_fg() {
+    let was_started = FG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .is_some();
+    if was_started && !active() {
+        shutdown_sl();
+    }
+}
+
+/// No frame generation in this build: the HLE shutdown call is a
+/// no-op here.
+#[cfg(not(feature = "fg-dlssg"))]
+pub fn shutdown_fg() {}
+
+/// Present one frame through Streamline DLSS-G, called from
+/// `framegen::present` in a `fg-dlssg` build. The presenter's own
+/// `frame`/`token` are not used: the Streamline frame identity is the
+/// last dispatch's token from `LAST`, which is also the token the
+/// constants were set with, so the Reflex markers carry the frame
+/// index the constants expect. A present with no dispatch since the
+/// previous present reuses the same tags — the same frame re-presented
+/// (occlusion/resize), not a new frame.
+///
+/// Order per the DLSS-G guide: pace with `slReflexSleep`, tag the
+/// last dispatch's resources, mark PresentStart, Present, mark
+/// PresentEnd, then read the DLSS-G state for the status and the
+/// generated-frame count. Any step failing falls back to a plain
+/// Present for that frame; a failed `slDLSSGSetOptions` disables FG
+/// for the run. `slReflexSleep` failing is best-effort pacing and
+/// never blocks the present. The FG state is locked only for short
+/// reads and writes, never across a Streamline call, so no path
+/// re-locks it while holding it.
+#[cfg(feature = "fg-dlssg")]
+pub(crate) fn present_fg(
+    swap_chain: &IDXGISwapChain3,
+    _frame: u64,
+    _token: Option<u64>,
+    allow_generation: bool,
+) -> HRESULT {
+    // SAFETY: the caller holds the presenter and has submitted the back
+    // buffer; this is the same call the direct path makes.
+    let plain = || unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+    if !allow_generation || !fg_active() {
+        return plain();
+    }
+    let Some(api) = api() else {
+        return plain();
+    };
+    let Some(fg_api) = fg_api() else {
+        return plain();
+    };
+    let Some(last) = LAST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .copied()
+    else {
+        return plain();
+    };
+    let viewport = ViewportHandle {
+        base: Base::new(VIEWPORT_GUID, 1),
+        value: 0,
+    };
+    // The swap chain's own description: back-buffer size, count, format.
+    // SAFETY: a live swap chain.
+    let desc = unsafe { swap_chain.GetDesc() };
+    let color_size = [desc.BufferDesc.Width, desc.BufferDesc.Height];
+    let tagged = match build_tags(&last.resources) {
+        Ok(tagged) => tagged,
+        Err(reason) => {
+            let mut fg = FG.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(fg) = fg.as_mut() {
+                if !fg.tag_failure_logged {
+                    fg.tag_failure_logged = true;
+                    tracing::warn!(%reason, "Streamline FG: tagging failed; presenting plain");
+                }
+            }
+            return plain();
+        }
+    };
+    let options_set_for = FG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|fg| fg.options_set_for);
+    if options_set_for != Some((color_size, last.render_size, DLSSG_MODE_ON)) {
+        let mut state = DlssGState {
+            base: Base::new(DLSSG_STATE_GUID, 4),
+            estimated_vram_usage_in_bytes: 0,
+            status: 0,
+            min_width_or_height: 0,
+            num_frames_actually_presented: 0,
+            num_frames_to_generate_max: 0,
+            b_reserved4: BOOLEAN_INVALID,
+            b_is_vsync_support_available: BOOLEAN_INVALID,
+            inputs_processing_completion_fence: null_mut(),
+            last_present_inputs_processing_completion_fence_value: 0,
+            b_is_dynamic_mfg_supported: BOOLEAN_INVALID,
+        };
+        // SAFETY: the state is written by the call; the options are
+        // null for a pure state read, as the header allows.
+        let result = unsafe { (fg_api.dlss_g_get_state)(&viewport, &mut state, null()) };
+        if result != RESULT_OK {
+            tracing::warn!("Streamline FG: slDLSSGGetState failed: {result}; FG off");
+            *FG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return plain();
+        }
+        let frames = clamp_frames(1, state.num_frames_to_generate_max);
+        if frames == 0 {
+            tracing::warn!("Streamline FG: this device reports numFramesToGenerateMax 0; FG off");
+            *FG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return plain();
+        }
+        let options = DlssGOptions {
+            base: Base::new(DLSSG_OPTIONS_GUID, 5),
+            mode: DLSSG_MODE_ON,
+            num_frames_to_generate: frames,
+            flags: 0,
+            dynamic_res_width: 0,
+            dynamic_res_height: 0,
+            num_back_buffers: desc.BufferCount,
+            mvec_depth_width: last.render_size[0],
+            mvec_depth_height: last.render_size[1],
+            color_width: color_size[0],
+            color_height: color_size[1],
+            color_buffer_format: desc.BufferDesc.Format.0 as u32,
+            mvec_buffer_format: tagged.resources[2].native_format,
+            depth_buffer_format: tagged.resources[1].native_format,
+            hud_less_buffer_format: tagged.resources[0].native_format,
+            ui_buffer_format: 0,
+            on_error_callback: null(),
+            b_reserved15: BOOLEAN_INVALID,
+            queue_parallelism_mode: 0,
+            enable_user_interface_recomposition: BOOLEAN_FALSE,
+            dynamic_target_frame_rate: 0.0,
+        };
+        // SAFETY: the options are complete for this viewport.
+        let result = unsafe { (fg_api.dlss_g_set_options)(&viewport, &options) };
+        if result != RESULT_OK {
+            tracing::warn!("Streamline FG: slDLSSGSetOptions failed: {result}; FG off");
+            *FG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return plain();
+        }
+        let max = state.num_frames_to_generate_max;
+        if let Some(fg) = FG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            fg.options_set_for = Some((color_size, last.render_size, DLSSG_MODE_ON));
+        }
+        tracing::info!(
+            "Streamline FG: DLSS-G on, generating {frames} frame(s) per real frame (device max {max})"
+        );
+    }
+    // SAFETY: the token is the dispatch's, alive for this frame.
+    let _ = unsafe { (fg_api.reflex_sleep)(last.token) };
+    // SAFETY: the tags describe the dispatch's own resources, alive
+    // for the present; the token and viewport match the constants.
+    let result = unsafe {
+        (api.set_tag_for_frame)(
+            last.token,
+            &viewport,
+            tagged.tags.as_ptr(),
+            tagged.tags.len() as u32,
+            null_mut(),
+        )
+    };
+    if result != RESULT_OK {
+        return plain();
+    }
+    // SAFETY: the token is the dispatch's, alive for this frame.
+    let _ = unsafe { (fg_api.pcl_set_marker)(PCL_PRESENT_START, last.token) };
+    let status = plain();
+    // SAFETY: the token is the dispatch's, alive for this frame.
+    let _ = unsafe { (fg_api.pcl_set_marker)(PCL_PRESENT_END, last.token) };
+    let mut state = DlssGState {
+        base: Base::new(DLSSG_STATE_GUID, 4),
+        estimated_vram_usage_in_bytes: 0,
+        status: 0,
+        min_width_or_height: 0,
+        num_frames_actually_presented: 0,
+        num_frames_to_generate_max: 0,
+        b_reserved4: BOOLEAN_INVALID,
+        b_is_vsync_support_available: BOOLEAN_INVALID,
+        inputs_processing_completion_fence: null_mut(),
+        last_present_inputs_processing_completion_fence_value: 0,
+        b_is_dynamic_mfg_supported: BOOLEAN_INVALID,
+    };
+    // SAFETY: the state is written by the call.
+    if unsafe { (fg_api.dlss_g_get_state)(&viewport, &mut state, null()) } == RESULT_OK {
+        if let Some(fg) = FG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            fg.frames_generated += state.num_frames_actually_presented as u64;
+            if state.status & DLSSG_STATUS_FAIL_REFLEX != 0 && !fg.reflex_failure_logged {
+                fg.reflex_failure_logged = true;
+                tracing::warn!("Streamline FG: DLSS-G reports Reflex not detected at runtime");
+            }
+        }
+    }
+    status
 }
 
 /// Build a Streamline `Resource` for a title resource. The description
@@ -838,12 +1398,71 @@ pub fn evaluate_sr(inputs: &SrInputs) -> Result<(), String> {
     if result != RESULT_OK {
         return Err(format!("slSetConstants failed: {result}"));
     }
-    // The five tags, in the guide's order and lifecycles.
-    let mut resources = [None, None, None, None, None, None, None];
-    for (i, slot) in resources.iter_mut().enumerate() {
-        *slot = Some(to_resource(inputs.resources[i].ptr, inputs.resources[i].state)?);
+    // The five tags, in the guide's order and lifecycles. The resources
+    // live in a Box so the tags' pointers into them stay valid when the
+    // struct moves — building the tags over a stack array and returning
+    // both would leave dangling pointers after the move.
+    let tagged = build_tags(&inputs.resources)?;
+    // SAFETY: the tags describe the dispatch's own resources, alive
+    // for the evaluation; the token and viewport match the constants.
+    let result = unsafe {
+        (api.set_tag_for_frame)(
+            token,
+            &viewport,
+            tagged.tags.as_ptr(),
+            tagged.tags.len() as u32,
+            inputs.list,
+        )
+    };
+    if result != RESULT_OK {
+        return Err(format!("slSetTagForFrame failed: {result}"));
     }
-    let resources = resources.map(|r| r.unwrap());
+    // SAFETY: no separate inputs — the tags carry them; the token,
+    // viewport and command list match the calls above.
+    let result = unsafe {
+        (api.evaluate_feature)(FEATURE_DLSS, token, null(), 0, inputs.list)
+    };
+    if result != RESULT_OK {
+        return Err(format!("slEvaluateFeature(DLSS) failed: {result}"));
+    }
+    // The dispatch-to-present handoff for frame generation: the token
+    // carries this frame's index, and the resources are the ones the
+    // present-time tags must point at. Step 6 reads it in `present_fg`.
+    // Only a `fg-dlssg` build keeps it — other builds never present
+    // through Streamline.
+    #[cfg(feature = "fg-dlssg")]
+    {
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastDispatch {
+            token,
+            resources: inputs.resources,
+            render_size: inputs.render_size,
+            upscale_size: inputs.upscale_size,
+        });
+    }
+    Ok(())
+}
+
+/// The five DLSS tags in the guide's order and lifecycles, built from
+/// the dispatch's resources: colour in, colour out, depth (held until
+/// present), motion vectors, exposure (a 1x1 extent). Shared by the SR
+/// evaluation and the frame-generation present, so both tag the same
+/// resources the same way. The resources live in a `Box`: the tags hold
+/// raw pointers into them, and moving the box never moves the heap
+/// array, so the pointers stay valid for the struct's lifetime.
+struct TaggedResources {
+    // Owns the heap array the tags point into. Read by `present_fg`
+    // for the tagged resources' formats; its job is keeping the memory
+    // alive for the tags' lifetime.
+    resources: Box<[Resource; 7]>,
+    tags: [ResourceTag; 5],
+}
+
+fn build_tags(src: &[SrResource; 7]) -> Result<TaggedResources, String> {
+    let mut built = [None, None, None, None, None, None, None];
+    for (i, slot) in built.iter_mut().enumerate() {
+        *slot = Some(to_resource(src[i].ptr, src[i].state)?);
+    }
+    let resources = Box::new(built.map(|r| r.unwrap()));
     let tags = [
         ResourceTag {
             base: Base::new(RESOURCE_TAG_GUID, 1),
@@ -886,23 +1505,7 @@ pub fn evaluate_sr(inputs: &SrInputs) -> Result<(), String> {
             },
         },
     ];
-    // SAFETY: the tags describe the dispatch's own resources, alive
-    // for the evaluation; the token and viewport match the constants.
-    let result = unsafe {
-        (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, inputs.list)
-    };
-    if result != RESULT_OK {
-        return Err(format!("slSetTagForFrame failed: {result}"));
-    }
-    // SAFETY: no separate inputs — the tags carry them; the token,
-    // viewport and command list match the calls above.
-    let result = unsafe {
-        (api.evaluate_feature)(FEATURE_DLSS, token, null(), 0, inputs.list)
-    };
-    if result != RESULT_OK {
-        return Err(format!("slEvaluateFeature(DLSS) failed: {result}"));
-    }
-    Ok(())
+    Ok(TaggedResources { resources, tags })
 }
 
 #[cfg(test)]
@@ -930,8 +1533,61 @@ mod tests {
     #[test]
     fn start_sr_rejects_an_unknown_quality() {
         // The quality check runs before the loader, so this needs no DLL.
-        let error = start_sr(3).unwrap_err();
+        let error = start_sr(3, false).unwrap_err();
         assert!(error.contains("quality 3"), "{error}");
+    }
+
+    #[test]
+    #[cfg(feature = "fg-dlssg")]
+    fn clamp_frames_caps_at_two_x_and_zero() {
+        // 2x means at most one generated frame per real frame; a device
+        // that reports a max of 0 generates none.
+        assert_eq!(clamp_frames(1, 1), 1);
+        assert_eq!(clamp_frames(1, 5), 1);
+        assert_eq!(clamp_frames(3, 1), 1);
+        assert_eq!(clamp_frames(1, 0), 0);
+        assert_eq!(clamp_frames(0, 5), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "fg-dlssg")]
+    fn fg_struct_layout_matches_the_headers() {
+        // The Streamline headers pin the field order; `#[repr(C)]`
+        // supplies the padding. These offsets are the C++ layout, so a
+        // wrong field order fails here instead of silently misbehaving
+        // on the desktop.
+        assert_eq!(std::mem::offset_of!(ReflexOptions, mode), 32);
+        assert_eq!(std::mem::offset_of!(ReflexOptions, frame_limit_us), 36);
+        assert_eq!(std::mem::offset_of!(ReflexOptions, virtual_key), 42);
+        assert_eq!(std::mem::offset_of!(ReflexOptions, id_thread), 44);
+        assert_eq!(std::mem::offset_of!(DlssGOptions, mode), 32);
+        assert_eq!(std::mem::offset_of!(DlssGOptions, num_frames_to_generate), 36);
+        assert_eq!(std::mem::offset_of!(DlssGOptions, color_width), 64);
+        assert_eq!(std::mem::offset_of!(DlssGOptions, ui_buffer_format), 88);
+        assert_eq!(std::mem::offset_of!(DlssGOptions, on_error_callback), 96);
+        assert_eq!(
+            std::mem::offset_of!(DlssGOptions, dynamic_target_frame_rate),
+            116
+        );
+        assert_eq!(std::mem::size_of::<DlssGOptions>(), 120);
+        assert_eq!(
+            std::mem::offset_of!(DlssGState, estimated_vram_usage_in_bytes),
+            32
+        );
+        assert_eq!(std::mem::offset_of!(DlssGState, status), 40);
+        assert_eq!(
+            std::mem::offset_of!(DlssGState, num_frames_to_generate_max),
+            52
+        );
+        assert_eq!(
+            std::mem::offset_of!(DlssGState, inputs_processing_completion_fence),
+            64
+        );
+        assert_eq!(
+            std::mem::offset_of!(DlssGState, b_is_dynamic_mfg_supported),
+            80
+        );
+        assert_eq!(std::mem::size_of::<DlssGState>(), 88);
     }
 
     #[test]

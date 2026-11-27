@@ -30,19 +30,23 @@ pub(super) fn active() -> bool {
 /// the run configured one; otherwise the `VICTORY_STREAMLINE_DIR`
 /// environment variable is read. `quality` is 0 performance, 1
 /// balanced, 2 quality — the same values `FsrPreset::dlss_quality`
-/// returns.
-pub(super) fn start(dir: Option<&Path>, quality: i32) -> Result<String, String> {
+/// returns. `fg` is true when the run also wants frame generation
+/// (a `fg-dlssg` build with `VICTORY_FRAMEGEN=1`): the FG features
+/// load with SR so `start_fg` can arm them later, at swap-chain time.
+pub(super) fn start(dir: Option<&Path>, quality: i32, fg: bool) -> Result<String, String> {
     if victory_gpu::streamline::active() {
         return Err("Streamline DLSS already initialized".into());
     }
     if let Some(dir) = dir {
         victory_gpu::streamline::set_dir(dir);
     }
-    victory_gpu::streamline::start_sr(quality)
+    victory_gpu::streamline::start_sr(quality, fg)
 }
 
-/// Stop Streamline DLSS SR. The title's upscaler falls back after this.
+/// Stop Streamline DLSS SR and frame generation. The title's upscaler
+/// falls back after this.
 pub(super) fn shut_down() {
+    victory_gpu::streamline::shutdown_fg();
     victory_gpu::streamline::shutdown_sr();
 }
 

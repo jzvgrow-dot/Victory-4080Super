@@ -162,6 +162,21 @@ Streamline DLSS-G instead, and the two can never be built together.
 `VICTORY_DLSS` is separate — it names the super-resolution preset, not
 frame generation. The launch below uses DLSS on an RTX card.
 
+A `fg-dlssg` build needs the Streamline folder too
+(`VICTORY_STREAMLINE_DIR`, the same folder as Streamline SR): it loads
+`sl.dlss_g.dll`, `sl.reflex.dll` and `sl.pcl.dll` from it, turns Reflex
+low-latency mode on, and generates at most one frame per real frame —
+2x is the cap on Ada, enforced in code from the device's own
+`numFramesToGenerateMax` (a device reporting 0 generates none). The
+panel and game UI ride inside the colour buffer in this build, so they
+are interpolated with the frame rather than composited separately. The
+launch below uses Streamline SR + DLSS-G on an RTX card.
+
+```powershell
+$env:VICTORY_STREAMLINE_DIR = '<Streamline SDK>'
+.\scripts\play.ps1 -Exe 'D:\victory-data\game\game.exe' -Console series-s -Dlss quality -FrameGen
+```
+
 ```powershell
 $env:VICTORY_FFX_FG_DIR = '<SDK signedbin>'
 .\scripts\play.ps1 -Exe 'D:\victory-data\game\game.exe' -Console series-s -Dlss quality -FrameGen

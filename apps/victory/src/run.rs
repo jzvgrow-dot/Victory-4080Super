@@ -52,7 +52,12 @@ fn host_upscaler(cfg: &victory_core::Config, preset: fsr_4k::FsrPreset, dlss: bo
         // NGX DLSS is the fallback, then FSR. Without the folder nothing
         // changes for existing users.
         if let Some(dir) = cfg.streamline_dir.as_deref() {
-            match fidelityfx::use_streamline_sr(Some(dir), preset.dlss_quality()) {
+            // Frame generation rides with SR in a `fg-dlssg` build when
+            // the run asks for it; the provider is armed at swap-chain
+            // time, not here.
+            let fg = cfg!(feature = "fg-dlssg")
+                && std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1");
+            match fidelityfx::use_streamline_sr(Some(dir), preset.dlss_quality(), fg) {
                 Ok(()) => {
                     // FSR stands by for a context whose Streamline feature fails.
                     if let Some(dir) = cfg.fidelityfx_dir.as_deref() {
