@@ -472,6 +472,12 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Renderer port 1 (`crate::port`): this placed shadow is title memory
+    /// in the title's 32-bit graphics heap, not merely in place. Its
+    /// ranges are declared ([`Shadow::declare_writes`]) so a CPU copy
+    /// reading them waits on the flight that wrote them; other placed
+    /// shadows are not declared.
+    ported: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4270,7 +4276,8 @@ impl Shadow {
     /// over it in a heap opened on it. Shaped as a copy so that everything
     /// that binds, views or keeps a copy works on it unchanged; what
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
-    fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
+    /// `ported` says it came from renderer port 1 ([`crate::port`]).
+    fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool, ported: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
         // Not a copy: not counted with them, and nothing asks what the
@@ -4280,6 +4287,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow.ported = ported;
         shadow
     }
 
@@ -4332,6 +4340,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            ported: false,
         }
     }
 
@@ -4406,6 +4415,18 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // Renderer port 1 only: the range is still declared, so a CPU
+            // copy reading it waits on the flight that wrote it (the
+            // relay's written list, from the step below). Nothing is
+            // copied back: the card writes title memory itself, and
+            // `copy_back` / `copy_back_done` both return at once for
+            // placed shadows. In-place memory that is not ported is not
+            // declared: declaring it would wait every CPU copy that
+            // touches it.
+            if self.ported {
+                let len = len.min(self.left(address));
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -6473,11 +6494,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, true)));
             return entry.shadow.clone();
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, false)));
             return entry.shadow.clone();
         }
         let (buffer, data) = host()?.title_shared_buffer(size)?;
@@ -6915,8 +6936,11 @@ fn loose_with(
             }
             // In place, if asked for and the window's memory can be opened: the
             // window is the title's own memory, with nothing to copy.
-            if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-                let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+            if let Some((placed, ported)) = crate::port::place_for(start, len, true)
+                .map(|p| (p, true))
+                .or_else(|| crate::inplace::place_for(start, len, true).map(|p| (p, false)))
+            {
+                let shadow = Arc::new(Shadow::placed(placed, start, len, true, ported));
                 note(&shadow);
                 map.insert((start, len), shadow.clone());
                 return Some(shadow);
