@@ -95,6 +95,10 @@ pub(super) fn stage() -> u32 {
 /// place in a list. The whole submission was refused for it, and stood 40 to
 /// 60 ms until the flights had landed (run n19).
 fn placed_order() -> bool {
+    // Renderer port RT: this order is its part 1.
+    if crate::port_rt::on() {
+        return true;
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_PLACED_ORDER") {
         return on;
@@ -214,8 +218,9 @@ enum Does {
     Read { from: usize, to: usize, asked: bool },
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
-    /// A copy that its list does on the card ([`place`]).
-    Placed { dst: usize, src: usize, len: usize },
+    /// A copy that its list does on the card ([`place`]). `from_upload`: the
+    /// copy takes its source bytes from CPU memory at submission (`Placed::prepare`).
+    Placed { dst: usize, src: usize, len: usize, from_upload: bool },
     /// Anything, anywhere.
     Run,
 }
@@ -307,7 +312,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
     for (p, d) in does.iter().enumerate() {
-        if let Does::Placed { dst, src, len } = *d
+        if let Does::Placed { dst, src, len, from_upload } = *d
             && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
         {
             let (to, from) = ((dst, dst + len), (src, src + len));
@@ -316,7 +321,17 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             };
             let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
             *behind = found.map(|i| (p, i));
-            if !by_order || found.is_some() {
+            // An upload-backed placed copy reads `src` from CPU memory in
+            // `Placed::prepare()`, so an earlier card-taken step that writes
+            // `src` (skipping the CPU copy) would leave `prepare()` with stale
+            // CPU bytes.
+            let earlier_writes_src = from_upload
+                && (0..p).any(|i| {
+                    taken[i]
+                        && reads_writes(&does[i])
+                            .is_some_and(|(_, w)| w.0 < w.1 && meet(w, from))
+                });
+            if !by_order || found.is_some() || earlier_writes_src {
                 return Err(BEHIND_PLACED);
             }
         }
@@ -449,7 +464,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     to: *at + *len,
                 },
                 Step::RawCopy { .. } => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
+                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len, from_upload: p.uses_upload() },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
@@ -481,7 +496,13 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     let (placed, reader) = behind?;
     let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
     let cut = place(placed)? + 1;
-    (place(reader)? >= cut).then_some(cut)
+    let apart = place(reader)? >= cut;
+    crate::port_rt::count(if apart {
+        crate::port_rt::CUT
+    } else {
+        crate::port_rt::SAME_LIST
+    });
+    apart.then_some(cut)
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
@@ -688,7 +709,18 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let by_order = placed_order();
+        let chosen = plan(&does, stage(), by_order, &mut None);
+        if does.iter().any(|d| matches!(d, Does::Placed { .. })) {
+            match (&chosen, by_order) {
+                (Err(BEHIND_PLACED), false) => crate::port_rt::count(crate::port_rt::REFUSED_OFF),
+                (Ok(_), true) if plan(&does, stage(), false, &mut None) == Err(BEHIND_PLACED) => {
+                    crate::port_rt::count(crate::port_rt::BY_ORDER)
+                }
+                _ => {}
+            }
+        }
+        let chosen = chosen?;
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -1029,11 +1061,37 @@ mod tests {
         assert_eq!(planned(&[copy(7000, 5000, 10, false), taken]), [(1, 0)]);
     }
 
+    /// Renderer port RT enables placed-copy ordering: a fill ahead of a placed
+    /// copy passes, while a fill behind it or an upload-backed placed copy
+    /// whose source was written by an earlier card-taken copy is refused.
+    #[test]
+    fn the_port_takes_the_order() {
+        crate::port_rt::PORT_RT_IN_TEST.set(true);
+        assert!(placed_order());
+        let placed = Does::Placed { dst: 2000, src: 3000, len: 64, from_upload: true };
+        let by_order = placed_order();
+        assert!(plan(&[fill(2032, 64, true), placed], 2, by_order, &mut None).is_ok());
+        assert_eq!(plan(&[placed, fill(2032, 64, true)], 2, by_order, &mut None), Err(BEHIND_PLACED));
+        // An earlier card-taken copy writing `src` (3000..3064) skips the CPU
+        // copy, so an upload-backed placed copy reading `src` from CPU memory
+        // would upload stale bytes and must be refused.
+        assert_eq!(
+            plan(&[copy(3000, 4000, 64, true), placed], 2, by_order, &mut None),
+            Err(BEHIND_PLACED)
+        );
+        // Whereas a GPU-copy-backed placed copy reads the GPU host copy and passes.
+        let gpu_placed = Does::Placed { dst: 2000, src: 3000, len: 64, from_upload: false };
+        assert!(plan(&[copy(3000, 4000, 64, true), gpu_placed], 2, by_order, &mut None).is_ok());
+        crate::port_rt::PORT_RT_IN_TEST.set(false);
+        // Without it (and without VICTORY_PLACED_ORDER) both were refused.
+        assert_eq!(plan(&[fill(2032, 64, true), placed], 2, false, &mut None), Err(BEHIND_PLACED));
+    }
+
     /// A copy at its place in a list is in the way of what reads or writes its
     /// bytes behind it, not of what did ahead of it.
     #[test]
     fn copies_at_their_place_stand_in_the_way_of_what_is_behind_them() {
-        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let placed = Does::Placed { dst: 2000, src: 3000, len: 64, from_upload: false };
         let behind = |does: &[Does]| {
             let mut found = None;
             let refused = plan(does, 2, true, &mut found);
