@@ -3775,6 +3775,14 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    let reclaim_len = if len != 0 {
+        len
+    } else {
+        allocation_end(at, at).saturating_sub(at)
+    };
+    if reclaim_len != 0 {
+        crate::shadow::title_memory_remapped(at as u64, reclaim_len as u64);
+    }
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -3851,6 +3859,8 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
+    // Retire contained idle shadows and MEM_DECOMMIT dead snapshot pages outside `GUARDS`.
+    crate::shadow::title_memory_remapped(at as u64, len as u64);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
