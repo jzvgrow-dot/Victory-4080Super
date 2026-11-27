@@ -4502,7 +4502,7 @@ mod late_tests {
         producer.defer_read_back(readback, title.as_mut_ptr(), [16, 2, 32]);
         producer.close();
 
-        let (submitted, sent) = host.submit(&[&producer], &[], true, None).ahead.unwrap();
+        let (submitted, sent) = host.submit(&[&producer], &[], true, None, None).ahead.unwrap();
         // SAFETY: the submission lock is held and the event and fence are
         // ours. The test keeps the producer, upload and destination alive.
         unsafe {
@@ -5995,7 +5995,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) -> u64 {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        self.submit(runs, &[], false, None).fence
+        self.submit(runs, &[], false, None, None).fence
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -6003,7 +6003,7 @@ impl Host {
     /// when invoked from `VICTORY_THIN=1` worker threads. Settles in-flight
     /// GPU work and waits for the upload list's fence before returning.
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
-        let _ = self.submit(&[list], &[], false, None);
+        let _ = self.submit(&[list], &[], false, None, None);
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -6032,22 +6032,26 @@ impl Host {
             return;
         }
         late_threads();
-        if let Some(cut) = {
+        let preplan = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            card_steps::cut_for(&runs)
-        } {
-            match split(lists, order, cut) {
-                Ok([(lists, order), (more, behind)]) => {
-                    let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
-                    let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
-                    self.execute_parts_stamped(lists, order, &first, heap_sync);
-                    self.execute_parts_stamped(more, behind, &second, heap_sync);
+            match card_steps::cut_or_plan(&runs) {
+                card_steps::CutOrPlan::Cut(cut) => {
+                    match split(lists, order, cut) {
+                        Ok([(lists, order), (more, behind)]) => {
+                            let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
+                            let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
+                            self.execute_parts_stamped(lists, order, &first, heap_sync);
+                            self.execute_parts_stamped(more, behind, &second, heap_sync);
+                        }
+                        Err((lists, order)) => self.send_late(lists, order, parts, heap_sync, None),
+                    }
+                    return;
                 }
-                Err((lists, order)) => self.send_late(lists, order, parts, heap_sync),
+                card_steps::CutOrPlan::Plan(plan) => Some(plan),
+                card_steps::CutOrPlan::None => None,
             }
-            return;
-        }
-        self.send_late(lists, order, parts, heap_sync);
+        };
+        self.send_late(lists, order, parts, heap_sync, preplan);
     }
 
     fn send_late(
@@ -6056,10 +6060,11 @@ impl Host {
         order: Vec<usize>,
         parts: &[usize],
         heap_sync: Option<u64>,
+        preplan: Option<card_steps::Preplan>,
     ) {
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true, heap_sync).ahead
+            self.submit(&runs, parts, true, heap_sync, preplan).ahead
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -6135,7 +6140,7 @@ impl Host {
     /// fence covering the list in either case.
     fn execute_own(&self, list: &HostList) -> (u64, u64) {
         late_threads();
-        let Submission { fence, ahead: flight } = self.submit(&[list], &[], true, None);
+        let Submission { fence, ahead: flight } = self.submit(&[list], &[], true, None, None);
         let Some((submitted, sent)) = flight else {
             return (0, fence);
         };
@@ -6381,6 +6386,7 @@ impl Host {
         parts: &[usize],
         late: bool,
         heap_sync: Option<u64>,
+        preplan: Option<card_steps::Preplan>,
     ) -> Submission<'a> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
@@ -6401,7 +6407,7 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let own = if late { self.card_steps(runs, preplan) } else { None };
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
