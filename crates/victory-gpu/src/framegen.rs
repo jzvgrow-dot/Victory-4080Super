@@ -479,6 +479,10 @@ fn surface_format(dxgi: i32) -> Option<u32> {
     })
 }
 
+// In a fg-dlssg build the Streamline arm returns first, so the FFX
+// body below is intentionally unreachable here — the allow is scoped
+// to dlssg builds only, so the ffx build still lints the FFX body.
+#[cfg_attr(feature = "fg-dlssg", allow(unreachable_code))]
 pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
@@ -495,6 +499,9 @@ pub(crate) fn swap_chain(
     // own plain chain.
     #[cfg(feature = "fg-dlssg")]
     {
+        // The FFX body below reads these; it is unreachable in this
+        // build, so name them here to keep the signature honest.
+        let _ = (device, frame);
         match crate::streamline::start_fg() {
             Ok(setup) => tracing::info!("frame generation: {setup}"),
             Err(reason) => {
@@ -967,6 +974,7 @@ fn register_ui(api: &Api, state: &mut State, ui: Option<&ID3D12Resource>) -> boo
     true
 }
 
+#[cfg_attr(feature = "fg-dlssg", allow(unreachable_code))]
 pub(crate) fn set_ui(ui: Option<&ID3D12Resource>) -> bool {
     // The Streamline provider has no separate UI plane: the panel and
     // game UI ride inside the colour buffer and are interpolated with
@@ -983,6 +991,7 @@ pub(crate) fn set_ui(ui: Option<&ID3D12Resource>) -> bool {
     api().is_some_and(|api| register_ui(api, &mut state, ui))
 }
 
+#[cfg_attr(feature = "fg-dlssg", allow(unreachable_code))]
 pub(crate) fn present(
     swap_chain: &IDXGISwapChain3,
     frame: u64,

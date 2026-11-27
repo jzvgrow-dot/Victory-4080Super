@@ -727,6 +727,14 @@ struct LastDispatch {
     upscale_size: [u32; 2],
 }
 
+// SAFETY: the token and the resource pointers are opaque handles the
+// title hands Streamline — our code never dereferences them, only
+// passes them back to Streamline entry points — and the `LAST` mutex
+// serializes the dispatch-to-present handoff. The struct still has to
+// be Send + Sync for the static mutex to exist at all.
+unsafe impl Send for LastDispatch {}
+unsafe impl Sync for LastDispatch {}
+
 #[cfg(feature = "fg-dlssg")]
 static LAST: std::sync::Mutex<Option<LastDispatch>> = std::sync::Mutex::new(None);
 
@@ -1079,8 +1087,11 @@ pub(crate) fn present_fg(
         value: 0,
     };
     // The swap chain's own description: back-buffer size, count, format.
-    // SAFETY: a live swap chain.
-    let desc = unsafe { swap_chain.GetDesc() };
+    // SAFETY: a live swap chain. A failed query means FG cannot set its
+    // options, so the frame goes out plain instead.
+    let Ok(desc) = (unsafe { swap_chain.GetDesc() }) else {
+        return plain();
+    };
     let color_size = [desc.BufferDesc.Width, desc.BufferDesc.Height];
     let tagged = match build_tags(&last.resources) {
         Ok(tagged) => tagged,
