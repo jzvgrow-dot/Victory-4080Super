@@ -28,6 +28,7 @@ One merge at a time, each A/B-measured on the 4080 Super before the next lands:
 
 ## Credits
 
+- **Jzv** maintains this fork — the merge queue and the tuning for the 4080 Super are his.
 - [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) is the base of this fork. GPL-3.0; so is this fork. Upstream's history is kept in the commit history.
 - The write-marks work came from [CRAZECRAZE/VIctory](https://github.com/CRAZECRAZE/VIctory/tree/raw-write-marks) (`f5bce0b67a`); its author is kept on the commit. Vice-Tay had removed the probe infrastructure it was written against, so it was re-ported across 9 files here.
 
