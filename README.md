@@ -1,3 +1,7 @@
+# Victory-4080Super
+
+Merged fork of [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) (base `16edfec`) with [Aviv's write-marks](https://github.com/CRAZECRAZE/VIctory/tree/raw-write-marks) (`f5bce0b67a`) — optimised for RTX 4080 Super (16 GB VRAM) + Ryzen 9 9950X + 32 GB DDR5, targeting a stable 30 FPS. GPL-3.0. Merge step 0 of the merge queue: write-marks first, then NVIDIA DLSS/descriptor work and renderer patches one at a time, each A/B measured.
+
 # Vice-Tay
 
 **Xbox Series compatibility on Windows, tuned on a GeForce RTX 4090.**
