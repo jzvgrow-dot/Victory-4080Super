@@ -724,7 +724,6 @@ struct LastDispatch {
     token: *mut c_void,
     resources: [SrResource; 7],
     render_size: [u32; 2],
-    upscale_size: [u32; 2],
 }
 
 // SAFETY: the token and the resource pointers are opaque handles the
@@ -1097,11 +1096,11 @@ pub(crate) fn present_fg(
         Ok(tagged) => tagged,
         Err(reason) => {
             let mut fg = FG.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(fg) = fg.as_mut() {
-                if !fg.tag_failure_logged {
-                    fg.tag_failure_logged = true;
-                    tracing::warn!(%reason, "Streamline FG: tagging failed; presenting plain");
-                }
+            if let Some(fg) = fg.as_mut()
+                && !fg.tag_failure_logged
+            {
+                fg.tag_failure_logged = true;
+                tracing::warn!(%reason, "Streamline FG: tagging failed; presenting plain");
             }
             return plain();
         }
@@ -1216,17 +1215,16 @@ pub(crate) fn present_fg(
         b_is_dynamic_mfg_supported: BOOLEAN_INVALID,
     };
     // SAFETY: the state is written by the call.
-    if unsafe { (fg_api.dlss_g_get_state)(&viewport, &mut state, null()) } == RESULT_OK {
-        if let Some(fg) = FG
+    if unsafe { (fg_api.dlss_g_get_state)(&viewport, &mut state, null()) } == RESULT_OK
+        && let Some(fg) = FG
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
-        {
-            fg.frames_generated += state.num_frames_actually_presented as u64;
-            if state.status & DLSSG_STATUS_FAIL_REFLEX != 0 && !fg.reflex_failure_logged {
-                fg.reflex_failure_logged = true;
-                tracing::warn!("Streamline FG: DLSS-G reports Reflex not detected at runtime");
-            }
+    {
+        fg.frames_generated += state.num_frames_actually_presented as u64;
+        if state.status & DLSSG_STATUS_FAIL_REFLEX != 0 && !fg.reflex_failure_logged {
+            fg.reflex_failure_logged = true;
+            tracing::warn!("Streamline FG: DLSS-G reports Reflex not detected at runtime");
         }
     }
     status
@@ -1448,7 +1446,6 @@ pub fn evaluate_sr(inputs: &SrInputs) -> Result<(), String> {
             token,
             resources: inputs.resources,
             render_size: inputs.render_size,
-            upscale_size: inputs.upscale_size,
         });
     }
     Ok(())
