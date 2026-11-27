@@ -498,7 +498,7 @@ pub(crate) fn dir() -> Option<PathBuf> {
 }
 
 /// Configure the Streamline folder before the first use.
-pub(crate) fn set_dir(dir: &Path) {
+pub fn set_dir(dir: &Path) {
     let _ = DIR.set(dir.to_path_buf());
 }
 
@@ -523,9 +523,9 @@ const FORMAT_R32G32B32A32_FLOAT: i32 = 2;
 
 /// One title resource for an SR dispatch: the raw `ID3D12Resource*`
 /// and its D3D12 state, exactly as the upscaling dispatch carries them.
-pub(crate) struct SrResource {
-    pub(crate) ptr: *mut c_void,
-    pub(crate) state: u32,
+pub struct SrResource {
+    pub ptr: *mut c_void,
+    pub state: u32,
 }
 
 /// Everything one DLSS SR evaluation needs, built from the title's
@@ -535,16 +535,16 @@ pub(crate) struct SrResource {
 /// the guide lists those five for DLSS; the reactive and transparency
 /// masks are optional (the NGX path has the same opt-out behind
 /// `VICTORY_DLSS_REACTIVE=0`).
-pub(crate) struct SrInputs {
-    pub(crate) list: *mut c_void,
-    pub(crate) resources: [SrResource; 7],
-    pub(crate) jitter: [f32; 2],
-    pub(crate) motion_scale: [f32; 2],
-    pub(crate) render_size: [u32; 2],
-    pub(crate) upscale_size: [u32; 2],
-    pub(crate) pre_exposure: f32,
-    pub(crate) reset: bool,
-    pub(crate) camera: [f32; 4],
+pub struct SrInputs {
+    pub list: *mut c_void,
+    pub resources: [SrResource; 7],
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    pub render_size: [u32; 2],
+    pub upscale_size: [u32; 2],
+    pub pre_exposure: f32,
+    pub reset: bool,
+    pub camera: [f32; 4],
 }
 
 struct SrState {
@@ -556,7 +556,7 @@ struct SrState {
 static SR: std::sync::Mutex<Option<SrState>> = std::sync::Mutex::new(None);
 
 /// Whether Streamline SR has started (the dispatch routes here then).
-pub(crate) fn active() -> bool {
+pub fn active() -> bool {
     SR.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
@@ -566,7 +566,7 @@ pub(crate) fn active() -> bool {
 /// run's DLSS quality (0 performance, 1 balanced, 2 quality — the same
 /// values `FsrPreset::dlss_quality` returns). Frame generation is not
 /// started here; that is step 6.
-pub(crate) fn start_sr(quality: i32) -> Result<String, String> {
+pub fn start_sr(quality: i32) -> Result<String, String> {
     if SR.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
         return Err("Streamline DLSS already initialized".into());
     }
@@ -645,7 +645,7 @@ pub(crate) fn start_sr(quality: i32) -> Result<String, String> {
 
 /// Stop Streamline SR: `slShutdown` and drop the state. DLSS SR stops
 /// serving the title's upscaler after this; the HLE falls back.
-pub(crate) fn shutdown_sr() {
+pub fn shutdown_sr() {
     let was_started = SR
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -700,7 +700,7 @@ fn is_hdr_format(format: i32) -> bool {
 /// call (or when the output size or mode changes), then a fresh frame
 /// token, the per-frame constants, the five resource tags, and the
 /// feature evaluation on the title's command list.
-pub(crate) fn evaluate_sr(inputs: &SrInputs) -> Result<(), String> {
+pub fn evaluate_sr(inputs: &SrInputs) -> Result<(), String> {
     let mut state = SR.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = state.as_mut() else {
         return Err("Streamline DLSS is not started".into());
