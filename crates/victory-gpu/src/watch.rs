@@ -867,13 +867,29 @@ fn note_shared(written: &[(usize, u16)]) -> u64 {
     now
 }
 
+/// Whether known view memory skips `GetWriteWatch` even without
+/// `VICTORY_PORT_GUARD=1` (`VICTORY_SKIP_VIEW_ASK=0` disables; on by default).
+/// Avoids ~215 refused kernel askings per frame (and binary-search halving of
+/// combined ranges) without enabling `PORT_GUARD`'s parallel `mprotect` path.
+fn skip_view_ask() -> bool {
+    if port_guard() {
+        return true;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SKIP_VIEW_ASK") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_VIEW_ASK").is_none_or(|v| v != "0"))
+}
+
 /// Whether the kernel would refuse to ask about `[start, end)` for its view
 /// memory (renderer port #6): read-only by our hand, or known a view
 /// ([`VIEWS`]). Such a range is left to [`writes`], which goes to the guards
 /// at once; asked with others it failed their asking too, which was then
 /// asked again by halves.
 fn refused_as_view(start: usize, end: usize) -> bool {
-    if !port_guard() || !light() {
+    if !skip_view_ask() || !light() {
         return false;
     }
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
@@ -1752,10 +1768,37 @@ pub(crate) fn port_guard_line(frames: f64) {
 /// find it no view ([`is_view`]) and say the range is not watched.
 static VIEWS: Bits = Bits::new();
 
+/// Blocks reserved as placeholders by `victory-hle::modules::xmem`.
+/// Under Wine/Proton `NtQueryVirtualMemory(MemoryRegionInformationEx = 7)`
+/// is unimplemented, so tracking placeholder reservations directly lets
+/// `known_holes()` work without ~13,700 `VirtualQuery` syscalls per frame.
+static PLACEHOLDERS: Bits = Bits::new();
+
+/// The runtime reserved placeholder memory at `[at, at + len)`.
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    for block in first..last {
+        PLACEHOLDERS.set(block);
+    }
+}
+
+fn forget_placeholders(first: usize, last: usize) {
+    if !PLACEHOLDERS.any(first, last) {
+        return;
+    }
+    let set: Vec<usize> = PLACEHOLDERS.set_in(first, last).collect();
+    for block in set {
+        PLACEHOLDERS.clear(block);
+    }
+}
+
 /// Whether a block of `[first, last)` is known view memory and the kernel
 /// need not be asked ([`VIEWS`]).
 fn known_views(first: usize, last: usize) -> bool {
-    port_guard() && light() && VIEWS.any(first, last)
+    skip_view_ask() && light() && VIEWS.any(first, last)
 }
 
 /// A bit per block of the address space, in pieces made when first needed
@@ -2143,6 +2186,9 @@ fn known_holes() -> bool {
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
 fn placeholder(block: usize) -> bool {
+    if PLACEHOLDERS.any(block, block + 1) {
+        return true;
+    }
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -2187,7 +2233,11 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
-    if len == 0 || !known_holes() {
+    if len == 0 {
+        return;
+    }
+    forget_placeholders(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if !known_holes() {
         return;
     }
     let g = guards();
@@ -2857,11 +2907,10 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     let rest = rest();
+    if skip_view_ask() && !VIEWS.all(first, last) {
+        (first..last).for_each(|block| VIEWS.set(block));
+    }
     if port_guard() {
-        // (Renderer port #6: known for a view from now on.)
-        if !VIEWS.all(first, last) {
-            (first..last).for_each(|block| VIEWS.set(block));
-        }
         return Some(guard_shared(first, last, &came, rest));
     }
     let mut g = guards_timed();
@@ -3776,9 +3825,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     if len != 0 {
-        forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
-        forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
+        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        forget_views(first, last);
+        forget_placeholders(first, last);
+    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) || PLACEHOLDERS.any(at / BLOCK, at / BLOCK + 1) {
+        let last = allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1);
+        forget_views(at / BLOCK, last);
+        forget_placeholders(at / BLOCK, last);
     }
     let mut g = guards();
     let first = at / BLOCK;
@@ -4909,7 +4962,8 @@ mod tests {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
         for &view in views {
-            title_memory_remapped(view, bytes);
+            let _changing = title_memory_remapping();
+            title_memory_unmapping(view, bytes);
             // SAFETY: a view of the section mapped by `two_views`.
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
