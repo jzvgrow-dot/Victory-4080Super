@@ -48,6 +48,7 @@ pub(crate) fn on() -> bool {
 /// be asked for (it is `asked + 1` then). A round asked for and not begun
 /// yet (`asked >= done + 2`: the one before it is not done) begins after
 /// now; with `asked == done + 1` round `asked` may be running already.
+#[cfg(test)]
 pub(crate) fn round_after(asked: u64, done: u64) -> (u64, bool) {
     if asked >= done + 2 { (asked, false) } else { (asked + 1, true) }
 }
