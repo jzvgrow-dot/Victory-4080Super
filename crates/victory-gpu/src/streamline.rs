@@ -32,8 +32,12 @@ use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
+// Only `present_fg` (fg-dlssg) names the swap chain or an HRESULT.
+#[cfg(feature = "fg-dlssg")]
 use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, IDXGISwapChain3};
-use windows::core::{HRESULT, Interface};
+use windows::core::Interface;
+#[cfg(feature = "fg-dlssg")]
+use windows::core::HRESULT;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
     LoadLibraryExW,
@@ -358,9 +362,9 @@ type SlDlssSetOptions =
 // `load_api`, so a folder without the FG plugins still serves SR.
 
 /// `sl::kFeatureReflex` / `sl::kFeaturePCL` (sl_core_types.h).
-#[cfg(feature = "fg-dlssg")]
+/// Ungated like `FEATURE_DLSS` / `FEATURE_DLSS_G`: `ensure_init` names
+/// them in its `fg` branch, which must compile in every build.
 const FEATURE_REFLEX: u32 = 3;
-#[cfg(feature = "fg-dlssg")]
 const FEATURE_PCL: u32 = 4;
 
 /// `sl::ReflexMode::eLowLatency` = 1 (eOff = 0, eLowLatencyWithBoost = 2).
