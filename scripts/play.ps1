@@ -11,7 +11,7 @@
 # -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance)
 # -Dlss4K       NVIDIA DLSS at 3840x2160 (quality, balanced or performance); FSR if it cannot start
 # -Build        target\diag (the default, the build all measurements are of) or target\release
-# -Machine      auto (the default: by the graphics card), 7900xtx, 4070, 4070tisuper, 4090, 3060 or laptop
+# -Machine      auto (the default: by the graphics card), 7900xtx, 4070, 4070tisuper, 4080super, 4090, 3060 or laptop
 #               (3060: a six-core NVIDIA desktop with 16 GB of RAM and a 12 GB card, docs/rtx3060-16gb.md;
 #               laptop: an NVIDIA PC with 16 GB of RAM and a 6-8 GB card, docs/laptop-16gb.md)
 # -More         other settings: -More @{VICTORY_PANEL='1'} or -More @{VICTORY_AMBIENT='1.0'}
@@ -33,7 +33,7 @@ param(
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Dlss4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
-    [ValidateSet('auto', '7900xtx', '4070', '4070tisuper', '4090', '3060', 'laptop')][string]$Machine = 'auto',
+    [ValidateSet('auto', '7900xtx', '4070', '4070tisuper', '4080super', '4090', '3060', 'laptop')][string]$Machine = 'auto',
     [hashtable]$More = @{}
 )
 $settings = @{
@@ -47,9 +47,11 @@ $controllers = @(if ($Machine -in 'auto', '7900xtx') {
     Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue
 })
 $hasNvidia = [bool]($controllers.PNPDeviceID -match 'VEN_10DE')
+$is4080Super = [bool]($controllers.Name -match '4080 SUPER')
 if ($Machine -eq 'auto') {
     # Use the existing vendor defaults. The 4070 / 7800X3D and 4070 Ti SUPER profiles are explicit.
-    $Machine = if ($hasNvidia) { '4090' } else { '7900xtx' }
+    # An RTX 4080 Super is detected by name and gets its own profile (4080super), not the 4090's.
+    $Machine = if ($is4080Super) { '4080super' } elseif ($hasNvidia) { '4090' } else { '7900xtx' }
 }
 if ($Machine -eq '7900xtx') {
     # i9-12900K, RX 7900 XTX, 64 GB: the page-mapping lock was fastest with one
@@ -126,6 +128,16 @@ if ($Machine -eq '4070tisuper') {
         $settings.VICTORY_CARD_WINDOWS_MB = '1024'; $settings.VICTORY_WINDOWS_BAR_MB = '4096'
     }
 }
+if ($Machine -eq '4080super') {
+    # RTX 4080 Super (16 GB, DXGI budget about 15.3 GB), Ryzen 9 9950X (sixteen cores), 32 GB.
+    # The 4090 profile's thread counts (16 cores record and land, set above) paired with the
+    # 4070 Ti SUPER profile's 16 GB VRAM card budgets. Provisional until tuned on this machine.
+    if (-not $Safe) {
+        $settings.VICTORY_CARD_RESERVE_BUDGETS = '1'
+        $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'; $settings.VICTORY_CARD_BUFFERS_MB = '1536'
+        $settings.VICTORY_CARD_WINDOWS_MB = '1024'; $settings.VICTORY_WINDOWS_BAR_MB = '4096'
+    }
+}
 if ($Machine -eq 'laptop') {
     # i7-13700H, RTX 3050 6 GB Laptop GPU, 16 GB (docs/laptop-16gb.md); asked for explicitly,
     # the measurements cover that one machine. On top of the NVIDIA settings above, which the
@@ -175,7 +187,7 @@ if ($Dlss4K) { $settings.VICTORY_DLSS_4K = $Dlss4K.ToLowerInvariant() }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 Write-Host "Settings for the $Machine$(if ($Safe) { ', safe' })$(if ($RayTracing) { ', with ray tracing' })."
-if ($Console -eq 'series-s' -and $Machine -in '4090', 'laptop') {
+if ($Console -eq 'series-s' -and $Machine -in '4090', '4080super', 'laptop') {
     Write-Host ("Series S requests {0} list translation threads, {1} for memory updates, and {2} for landing." -f
         $settings.VICTORY_THIN_THREADS, $settings.VICTORY_UNDER_THREADS, $settings.VICTORY_LAND_THREADS)
 }

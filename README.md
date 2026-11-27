@@ -23,7 +23,7 @@ Test machine: Windows 11, Ryzen 9 9950X, RTX 4080 Super 16 GB, 32 GB DDR5.
 One merge at a time, each A/B-measured on the 4080 Super before the next lands:
 
 1. DLSS and Streamline frame generation, descriptor-heap rework, memory-compares-on-card
-2. Belobug renderer patches, one at a time
+2. Belobug renderer patches — already in the tree, off by default; enable and bench one at a time (Port 5's headline win mostly doesn't apply on NVIDIA)
 3. Threading, view dedup, residency, and the rest of the queue
 
 ## Credits
