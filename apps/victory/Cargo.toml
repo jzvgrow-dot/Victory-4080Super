@@ -28,7 +28,7 @@ tempfile.workspace = true
 # The default build generates frames with AMD FFX (the only provider so
 # far). `fg-dlssg` selects Streamline DLSS-G instead; the two are
 # mutually exclusive by design (see the compile_error in src/main.rs).
-default = ["fg-ffx"]
+default = ["fg-ffx", "mimalloc"]
 fg-ffx = ["victory-hle/fg-ffx"]
 fg-dlssg = ["victory-hle/fg-dlssg"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

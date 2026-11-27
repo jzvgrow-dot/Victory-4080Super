@@ -25,6 +25,7 @@ blake3.workspace = true
 tempfile.workspace = true
 
 [features]
+default = ["mimalloc"]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 mimalloc = ["dep:mimalloc"]
