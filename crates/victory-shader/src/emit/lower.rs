@@ -74,6 +74,9 @@ pub(crate) struct Lowered {
     /// Whether the pixel program declares early depth-stencil.
     #[cfg(test)]
     pub early_depth: bool,
+    /// Written-page marks emitted while lowering.
+    #[cfg(test)]
+    pub marks_written: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -296,6 +299,9 @@ struct Lower<'a> {
     /// In the instruction being lowered: the host copy its root view's bytes
     /// are in ([`Lower::root_memory`]).
     root_copy: Option<V>,
+    /// Written-page marks emitted ([`Lower::mark_written`]).
+    #[cfg(test)]
+    marks_written: u32,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
     mask_phis: HashMap<Value, V>,
@@ -2219,6 +2225,8 @@ impl<'a> Lower<'a> {
             stale: HashSet::new(),
             coherent: HashSet::new(),
             root_copy: None,
+            #[cfg(test)]
+            marks_written: 0,
             page_there: None,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
@@ -2438,7 +2446,7 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
             match self.root_memory(&src, off, guard, false) {
-                Some((h, byte)) => {
+                Some((h, byte, _, _, _)) => {
                     off = byte;
                     Some(h)
                 }
@@ -3069,6 +3077,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            marks_written: self.marks_written,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -3915,6 +3925,10 @@ impl<'a> Lower<'a> {
     /// (`MEMORY_MARKS_BASE`): the first byte's, and the last byte's where
     /// the store crosses into the next page. For lanes that run only.
     fn mark_written(&mut self, lo: V, hi: V, page: V, bytes: u32) {
+        #[cfg(test)]
+        {
+            self.marks_written += 1;
+        }
         self.mark_page(page);
         let (end_lo, end_hi) = self.address_plus(lo, hi, bytes as i32 - 1);
         let last = self.memory_page(end_lo, end_hi);
@@ -3968,7 +3982,7 @@ impl<'a> Lower<'a> {
     /// another block.
     /// shortcut: an access of several dwords is taken not to cross the end
     /// of a host copy (the builder's records lie on their size).
-    fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V)> {
+    fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V, V, V, V)> {
         let (lo, hi) = self.root_address(src)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -3991,9 +4005,13 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte, _) = self.memory(sum, hi, guard, store);
+        let (h, byte, page) = self.memory(sum, hi, guard, store);
         self.root_copy = Some(h);
-        Some((h, byte))
+        // The caller also needs the title address and its directory page:
+        // a store or atomic through this view must mark the pages it
+        // writes (B1), and only the address the view is built around gives
+        // them.
+        Some((h, byte, sum, hi, page))
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
@@ -7358,7 +7376,7 @@ impl<'a> Lower<'a> {
                 && super::builder_bounds();
             let mut root = false;
             let h = match self.root_memory(src, addr, None, false) {
-                Some((h, byte)) => {
+                Some((h, byte, _, _, _)) => {
                     addr = byte;
                     root = true;
                     h
@@ -12968,8 +12986,36 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
+            if let Some((_, byte, sum, hi, page)) =
+                self.root_memory(src, off, guard, store || atomic.is_some())
+            {
                 off = byte;
+                // A store or atomic through a root view writes title memory
+                // the host copies back: mark the pages it writes, in the
+                // same guard as the store and before it runs. Without this
+                // (B1) the host's write-marks compare skips pages a shader
+                // wrote, and the copy-back goes stale. One mark here covers
+                // all three emission paths below (narrow, atomic, store):
+                // they share this address, page and guard, and all run
+                // after it in program order.
+                if store || atomic.is_some() {
+                    // Narrow stores write bits/8 bytes, atomics 4, stores
+                    // count*4. A d16 store writes count*2 but is marked
+                    // count*4: over-marking is safe, it only costs a
+                    // compare; under-marking is the missed write.
+                    let bytes = if let Some((bits, _)) = narrow {
+                        u32::from(bits) / 8
+                    } else if atomic.is_some() {
+                        4
+                    } else {
+                        u32::from(count) * 4
+                    };
+                    if super::write_marks() {
+                        let at = self.begin_guarded(guard);
+                        self.mark_written(sum, hi, page, bytes);
+                        self.end_guarded(at, &[]);
+                    }
+                }
             }
         }
         let c = self.cur;

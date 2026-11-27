@@ -367,6 +367,49 @@ fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
 }
 
 #[test]
+fn a_store_through_a_root_view_marks_the_pages_it_writes() {
+    // A builder program: one descriptor root parameter, spilled (its
+    // user-data index 16 is past the two user SGPRs in registers), whose
+    // address the code builds a descriptor around and stores through.
+    // B1: without the mark in `buffer()`, the host's write-marks compare
+    // skips the pages this store writes, and the copy-back goes stale.
+    // The descriptor construction mirrors
+    // `resource::tests::root_descriptors_are_built_in_code`.
+    let words = [
+        0xBE88_0310, // s_mov_b32 s8, s16
+        0x8809_FF11, 0x0010_0000, // s_or_b32 s9, s17, 0x100000
+        0xBE8A_03C1, // s_mov_b32 s10, -1
+        0xBE8B_03FF, 0x1101_4FAC, // s_mov_b32 s11, 0x11014fac
+        0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+        0x8002_0000,
+        S_ENDPGM,
+    ];
+    let program = || {
+        (
+            vec![root(RootType::Descriptor, 16, 0)],
+            vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 16,
+                slot: 0,
+            }],
+        )
+    };
+    super::super::set_write_marks(true);
+    let (layout, used) = program();
+    let lowered = lower_with(&words, layout, used);
+    super::super::set_write_marks(false);
+    assert_eq!(lowered.unwrap().marks_written, 1);
+    // And with the switch off, no mark is emitted at all.
+    let (layout, used) = program();
+    assert_eq!(lower_with(&words, layout, used).unwrap().marks_written, 0);
+}
+
+#[test]
 fn the_24_bit_multiplies_lower_both_halves() {
     // VOP2 `op v0, v1, v2`: v_mul_i32_i24 and v_mul_u32_u24 (the low
     // dword) and v_mul_hi_i32_i24 and v_mul_hi_u32_u24 (the high one).

@@ -151,6 +151,13 @@ pub fn write_marks() -> bool {
         || *ON.get_or_init(|| matches!(std::env::var("VICTORY_WRITE_MARKS").as_deref(), Ok("1" | "check")))
 }
 
+/// Test-only: force the write-marks switch for this thread (the
+/// environment-variable read above is cached once per process).
+#[cfg(test)]
+pub(crate) fn set_write_marks(on: bool) {
+    WRITE_MARKS.with(|c| c.set(on));
+}
+
 thread_local! {
     static WRITE_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
