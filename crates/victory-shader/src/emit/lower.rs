@@ -13004,11 +13004,11 @@ impl<'a> Lower<'a> {
                     // count*4: over-marking is safe, it only costs a
                     // compare; under-marking is the missed write.
                     let bytes = if let Some((bits, _)) = narrow {
-                        u32::from(bits) / 8
+                        bits / 8
                     } else if atomic.is_some() {
                         4
                     } else {
-                        u32::from(count) * 4
+                        count * 4
                     };
                     if super::write_marks() {
                         let at = self.begin_guarded(guard);
