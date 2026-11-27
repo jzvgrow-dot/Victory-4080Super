@@ -437,10 +437,7 @@ impl Counters {
     fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
         let record_ns = crate::copystat::peek(crate::copystat::C::RecordNs);
-        #[cfg(not(feature = "diagnostics"))]
-        let record_ns = 0;
         Counters([
             super::worked(),
             get(&CARD_CLOCK_US[0]),
@@ -922,7 +919,6 @@ impl Panel {
         let snap = self.snap.as_ref()?;
         let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
-        #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         let framegen = !matches!(target, Target::BackBuffer);
