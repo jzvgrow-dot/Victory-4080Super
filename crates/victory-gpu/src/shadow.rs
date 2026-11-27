@@ -2483,11 +2483,69 @@ fn write_marks() -> Marks {
     })
 }
 
+/// Whether the run checks the marks (`VICTORY_WRITE_MARKS=check`): then,
+/// without the late wait, they are cleared after every submission's
+/// copy-back (`crate::host`), so each submission's compare sees only its
+/// own marks.
+pub(crate) fn marks_checked() -> bool {
+    write_marks() == Marks::Check
+}
+
+/// Mode `1`'s tripwire: every [`canary_period`]-th piece the marks leave
+/// out of the compare is compared all the same. One that differs is a
+/// store the marks missed: it is named, copied back, and the compare is
+/// whole for the rest of the run ([`Canary::tripped`]). Pieces left out
+/// before that may be lost: a tripped canary means the run's results do
+/// not count and the activation stops. (With the relay a later flight's
+/// bytes can be seen before its mark and trip it too: the safe side.)
+struct Canary {
+    /// Pieces left out so far.
+    seen: AtomicU64,
+    /// A left-out piece was found to differ.
+    tripped: AtomicBool,
+}
+
+impl Canary {
+    const fn new() -> Self {
+        Canary { seen: AtomicU64::new(0), tripped: AtomicBool::new(false) }
+    }
+}
+
+static CANARY: Canary = Canary::new();
+
+/// `VICTORY_WRITE_MARKS_CANARY`: one in how many pieces mode `1` leaves out
+/// is compared all the same (default 64; `0`: none).
+fn canary_period() -> u64 {
+    static PERIOD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERIOD.get_or_init(|| std::env::var("VICTORY_WRITE_MARKS_CANARY").ok().and_then(|v| v.parse().ok()).unwrap_or(64))
+}
+
+/// Whether the canary tripped this run: mode `1` compares whole since.
+pub(crate) fn canary_tripped() -> bool {
+    CANARY.tripped.load(Ordering::Relaxed)
+}
+
 /// Whether a 64 KiB piece of a copy (`now`, at title address `at`) differs
 /// from the snapshot's (`old`); `marked_only` as [`Shadow::marked_only`]
 /// says of the copy.
 fn piece_differs(marked_only: bool, at: usize, now: &[u8], old: &[u8]) -> bool {
-    let mode = write_marks();
+    piece_differs_in(write_marks(), &CANARY, canary_period(), marked_only, || crate::memory::marked(at), at, now, old)
+}
+
+/// [`piece_differs`] with the mode, the canary and its period, and the
+/// page's mark (asked only where it decides) given.
+#[allow(clippy::too_many_arguments)]
+fn piece_differs_in(
+    mode: Marks,
+    canary: &Canary,
+    period: u64,
+    marked_only: bool,
+    page_marked: impl FnOnce() -> bool,
+    at: usize,
+    now: &[u8],
+    old: &[u8],
+) -> bool {
+    let mode = if mode == Marks::Skip && canary.tripped.load(Ordering::Relaxed) { Marks::Off } else { mode };
     if mode == Marks::Off {
         return now != old;
     }
@@ -2495,12 +2553,29 @@ fn piece_differs(marked_only: bool, at: usize, now: &[u8], old: &[u8]) -> bool {
         BACK_CLASS[9].fetch_add(now.len() as u64, Ordering::Relaxed);
         return now != old;
     }
-    if crate::memory::marked(at) {
+    if page_marked() {
         return now != old;
     }
     BACK_CLASS[7].fetch_add(now.len() as u64, Ordering::Relaxed);
     if mode == Marks::Skip {
-        return false;
+        let n = canary.seen.fetch_add(1, Ordering::Relaxed) + 1;
+        if period == 0 || !n.is_multiple_of(period) {
+            return false;
+        }
+        BACK_CLASS[10].fetch_add(1, Ordering::Relaxed);
+        if now == old {
+            return false;
+        }
+        BACK_CLASS[8].fetch_add(1, Ordering::Relaxed);
+        if !canary.tripped.swap(true, Ordering::Relaxed) {
+            tracing::error!(
+                at = format_args!("{at:#x}"),
+                "write marks: canary tripped: a piece left out of the compare differs from its snapshot and no shader \
+                 marked its page. It is copied back, and every piece is compared from now on; the run does not count \
+                 and VICTORY_WRITE_MARKS=1 must not be trusted"
+            );
+        }
+        return true;
     }
     let differs = now != old;
     if differs {
@@ -2604,8 +2679,9 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize, bool)>) -> Vec<Vec
 /// windows, in buffers' copies, and of those in copies of 1 MiB or more;
 /// ranges compared in windows and in buffers' copies; with
 /// [`write_marks`], bytes of those in unmarked pages, unmarked pieces that
-/// differed, and bytes in copies shaders also write through views.
-static BACK_CLASS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// differed (with `1`: found by the canary), bytes in copies shaders also
+/// write through views, and pieces the canary compared all the same.
+static BACK_CLASS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// For the frame-rate line: where the CPU's search for shader writes goes
 /// (per frame). A copy of a title buffer can go to the card's memory,
@@ -2613,10 +2689,28 @@ static BACK_CLASS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    if c.iter().all(|&v| v == 0.0) {
+    let mb = |v: f64| v / (1 << 20) as f64;
+    // First, and even in a frame with nothing compared: the check run is
+    // read from this line.
+    let mode = write_marks();
+    if mode != Marks::Off {
+        let [swept, after, refused] = crate::memory::clear_counts();
+        tracing::info!(
+            "write marks per frame (VICTORY_WRITE_MARKS): {:.1} MB of the declared ranges {} the compare, no shader marked their \
+             pages; {:.1} MB in copies shaders also write through views, compared whole; {:.0} pieces differed with their \
+             page unmarked since the last line; canary: {:.0} left-out pieces compared, tripped {}; marks cleared {swept} \
+             times by the sweep and {after} after submissions, {refused} clears refused",
+            mb(c[7]),
+            if mode == Marks::Skip { "left out of" } else { "that `1` would leave out of" },
+            mb(c[9]),
+            c[8] * frames,
+            c[10] * frames,
+            canary_tripped(),
+        );
+    }
+    if c[..7].iter().all(|&v| v == 0.0) {
         return;
     }
-    let mb = |v: f64| v / (1 << 20) as f64;
     tracing::info!(
         "shader writes looked for on the CPU per frame: {:.1} MB compared in {:.0} ranges of windows outside buffers ({:.1} MB \
          snapshotted), {:.1} MB in {:.0} ranges of title buffers' copies ({:.1} MB snapshotted), of them {:.1} MB in copies \
@@ -2630,17 +2724,83 @@ pub(crate) fn back_line(frames: f64) {
         mb(c[1]),
         mb(c[4]),
     );
-    let mode = write_marks();
-    if mode != Marks::Off {
-        tracing::info!(
-            "write marks per frame (VICTORY_WRITE_MARKS): {:.1} MB of the ranges above {} the compare, no shader marked their \
-             pages; {:.1} MB in copies shaders also write through views, compared whole; {:.0} pieces differed with their \
-             page unmarked since the last line",
-            mb(c[7]),
-            if mode == Marks::Skip { "left out of" } else { "that `1` would leave out of" },
-            mb(c[9]),
-            c[8] * frames,
-        );
+}
+
+#[cfg(test)]
+mod marks_tests {
+    use super::{Canary, Marks, piece_differs_in};
+    use std::sync::atomic::Ordering;
+
+    const AT: usize = 0x12_0000;
+
+    /// (`mode`, the copy only raw stores write, the page marked, the
+    /// piece changed) with a fresh canary of period `period`; and whether
+    /// the canary tripped.
+    fn run(mode: Marks, period: u64, marked_only: bool, marked: bool, changed: bool) -> (bool, bool) {
+        let canary = Canary::new();
+        let (now, old) = ([1u8; 64], [if changed { 2u8 } else { 1 }; 64]);
+        let differs = piece_differs_in(mode, &canary, period, marked_only, || marked, AT, &now, &old);
+        (differs, canary.tripped.load(Ordering::Relaxed))
+    }
+
+    /// Off and check compare every piece, whatever the copy and its marks.
+    #[test]
+    fn off_and_check_find_every_change() {
+        for mode in [Marks::Off, Marks::Check] {
+            for marked_only in [false, true] {
+                for marked in [false, true] {
+                    assert_eq!(run(mode, 64, marked_only, marked, true), (true, false));
+                    assert_eq!(run(mode, 64, marked_only, marked, false), (false, false));
+                }
+            }
+        }
+    }
+
+    /// `1` leaves out only an unmarked page of a copy only raw stores
+    /// write; a copy shaders also write through views, or a marked page,
+    /// is compared.
+    #[test]
+    fn skip_leaves_out_only_unmarked_pages_of_raw_only_copies() {
+        // Period 0: no canary, so what is left out is exactly what the
+        // marks say.
+        assert_eq!(run(Marks::Skip, 0, true, false, true), (false, false));
+        assert_eq!(run(Marks::Skip, 0, true, true, true), (true, false));
+        assert_eq!(run(Marks::Skip, 0, false, false, true), (true, false));
+        assert_eq!(run(Marks::Skip, 0, false, true, false), (false, false));
+    }
+
+    /// The page's mark is not asked for where it decides nothing.
+    #[test]
+    fn the_mark_is_read_only_where_it_decides() {
+        let canary = Canary::new();
+        let (now, old) = ([0u8; 8], [0u8; 8]);
+        for (mode, marked_only) in [(Marks::Off, true), (Marks::Skip, false), (Marks::Check, false)] {
+            piece_differs_in(mode, &canary, 1, marked_only, || panic!("asked"), AT, &now, &old);
+        }
+    }
+
+    /// The canary compares every n-th left-out piece; one that changed is
+    /// found, trips it, and from then on `1` compares every piece.
+    #[test]
+    fn the_canary_finds_a_missed_store_and_turns_skipping_off() {
+        let canary = Canary::new();
+        let (same, changed) = ([5u8; 16], [6u8; 16]);
+        let skip = |now: &[u8]| piece_differs_in(Marks::Skip, &canary, 3, true, || false, AT, now, &same);
+        // Pieces 1 and 2 left out unseen, even changed ones (what the
+        // marks would lose); piece 3 compared, unchanged.
+        assert!(!skip(&changed));
+        assert!(!skip(&changed));
+        assert!(!skip(&same));
+        assert!(!canary.tripped.load(Ordering::Relaxed));
+        assert!(!skip(&changed));
+        assert!(!skip(&changed));
+        // Piece 6: compared, changed: found and tripped.
+        assert!(skip(&changed));
+        assert!(canary.tripped.load(Ordering::Relaxed));
+        // Tripped: every piece compared, as without the switch.
+        assert!(skip(&changed));
+        assert!(!skip(&same));
+        assert_eq!(canary.seen.load(Ordering::Relaxed), 6);
     }
 }
 
@@ -3544,6 +3704,16 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Host copies holding a declared range whose copy-back has not ended
+/// ([`Shadow::set_pending`]): the marks must not be cleared while there
+/// are any (`crate::memory::clear_marks`).
+static PENDING_COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`PENDING_COPIES`].
+pub(crate) fn pending_copies() -> usize {
+    PENDING_COPIES.load(Ordering::Acquire)
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
@@ -3553,6 +3723,10 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        // (A copy let go with a range still declared: no copy-back comes.)
+        if *self.has_pending.get_mut() {
+            PENDING_COPIES.fetch_sub(1, Ordering::AcqRel);
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -4162,6 +4336,18 @@ impl Shadow {
         }
     }
 
+    /// [`Shadow::has_pending`], keeping [`PENDING_COPIES`] in step. Under
+    /// the pending lock.
+    fn set_pending(&self, on: bool) {
+        if self.has_pending.swap(on, Ordering::AcqRel) != on {
+            if on {
+                PENDING_COPIES.fetch_add(1, Ordering::AcqRel);
+            } else {
+                PENDING_COPIES.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
     /// Whether the compare of the copy's declared ranges may leave out the
     /// pieces whose pages no shader marked ([`write_marks`]): shaders can
     /// only have written the copy by stores at raw addresses.
@@ -4194,12 +4380,27 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         self.viewed.store(true, Ordering::Relaxed);
-        self.gpu_writes_marked(list, address, len);
+        self.declare_writes(list, address, len);
     }
 
     /// [`Shadow::gpu_writes`] for stores at raw addresses, whose shaders
-    /// mark the pages they write ([`write_marks`]).
-    pub(crate) fn gpu_writes_marked(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+    /// mark the pages they write ([`write_marks`]). The token says every
+    /// GPU write the range can receive is such a store; only
+    /// `crate::memory` can make one.
+    #[expect(dead_code, reason = "called when `Memory::small` converts, after the three-run check passes")]
+    pub(crate) fn gpu_writes_marked(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        len: u64,
+        _raw_stores_only: crate::memory::RawStoresOnly,
+    ) {
+        self.declare_writes(list, address, len);
+    }
+
+    /// The declaration [`Shadow::gpu_writes`] and
+    /// [`Shadow::gpu_writes_marked`] share.
+    fn declare_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -4241,7 +4442,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
-            self.has_pending.store(true, Ordering::Release);
+            self.set_pending(true);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -4266,7 +4467,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
-        self.has_pending.store(true, Ordering::Release);
+        self.set_pending(true);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -4557,7 +4758,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
-        self.has_pending.store(!pending.is_empty(), Ordering::Release);
+        self.set_pending(!pending.is_empty());
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -5983,7 +6184,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
-        shadow.has_pending.store(true, Ordering::Release);
+        shadow.set_pending(true);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };

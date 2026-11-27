@@ -3338,6 +3338,9 @@ impl HostHeap {
     /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
+    /// (Not [`crate::shadow::Shadow::view_made`]: `crate::memory` makes its
+    /// raw-address views here, whose stores mark their pages; the root
+    /// views `crate::draw` makes here are told at their call site.)
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;

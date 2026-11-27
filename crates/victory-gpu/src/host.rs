@@ -549,8 +549,9 @@ fn sweep() {
     {
         return;
     }
-    // Nothing is on the card or being copied back here.
-    crate::memory::clear_marks();
+    // Nothing should be on the card or being copied back here; the clear
+    // checks that itself and is refused (and counted) otherwise.
+    crate::memory::clear_marks(crate::memory::Clear::Sweep);
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -3378,6 +3379,12 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
         }
     }
     *ranges = out;
+}
+
+/// Whether nothing is in the air or being landed (no flight of [`late`]
+/// waits to be settled): for `crate::memory::clear_marks`.
+pub(crate) fn at_rest() -> bool {
+    !flying()
 }
 
 /// Whether anything is in the air.
@@ -6798,6 +6805,14 @@ impl Host {
         hand_back(&back);
         if let Some(card) = card {
             self.card_done(card);
+        }
+        // `VICTORY_WRITE_MARKS=check` without the late wait: this
+        // submission's compare is done and nothing else is in the air, so
+        // the marks start afresh for the next one. Exact per submission: a
+        // store whose mark is missing cannot hide behind another store's
+        // mark on the same page from earlier in the second.
+        if !crate::host::late() && crate::shadow::marks_checked() {
+            crate::memory::clear_marks(crate::memory::Clear::Submission);
         }
         #[cfg(feature = "diagnostics")]
         if !back.is_empty() {

@@ -251,16 +251,79 @@ fn marked_in(marks: *const u32, at: usize) -> bool {
     word >> (page % 32) & 1 != 0
 }
 
-/// The marks start afresh. Only with no submission on the card and none
-/// being copied back (`crate::host::sweep`): a mark cleared before its
-/// store is looked for is a store lost.
-pub(crate) fn clear_marks() {
-    let marks = MARKS.load(Ordering::Acquire);
-    if !marks.is_null() {
-        // SAFETY: the marks' dwords; nothing on the card writes them now.
-        unsafe { std::ptr::write_bytes(marks, 0, MEMORY_MARKS_DWORDS as usize) };
-    }
+/// Who asks for the marks to start afresh ([`clear_marks`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Clear {
+    /// The once-a-second sweep (`crate::host::sweep`).
+    Sweep,
+    /// A submission's copy-back has just ended, with nothing else in the
+    /// air (`VICTORY_WRITE_MARKS=check` without the late wait: marks are
+    /// then exact per submission, and one store's mark cannot hide
+    /// another's missing one).
+    Submission,
 }
+
+/// Clears done by the sweep, clears done after a submission, and clears
+/// refused because something could still need the marks; since the last
+/// frame-rate line ([`clear_counts`]).
+static CLEARS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether the marks may be cleared now: no submission started and not
+/// finished, nothing in the air or being landed (`crate::host::at_rest`),
+/// and no host copy holding a declared range whose copy-back has not ended
+/// (`crate::shadow::pending_copies`). The last covers the stretch between
+/// a submission's finish and its compare. A refusal keeps marks that are
+/// no longer needed: the compare looks at more than it must, and loses
+/// nothing.
+fn may_clear(submissions: (u64, u64), at_rest: bool, pending_copies: usize) -> bool {
+    submissions.0 == submissions.1 && at_rest && pending_copies == 0
+}
+
+/// The marks start afresh, if [`may_clear`] says nothing still needs them:
+/// a mark cleared before its store is looked for is a store lost. True if
+/// they were cleared; a refusal is counted ([`clear_counts`]).
+pub(crate) fn clear_marks(why: Clear) -> bool {
+    let marks = MARKS.load(Ordering::Acquire);
+    if marks.is_null() {
+        return false;
+    }
+    if !may_clear(crate::host::submissions(), crate::host::at_rest(), crate::shadow::pending_copies()) {
+        let refused = CLEARS[2].fetch_add(1, Ordering::Relaxed) + 1;
+        if refused.is_power_of_two() {
+            let (started, finished) = crate::host::submissions();
+            tracing::info!(
+                ?why,
+                started,
+                finished,
+                at_rest = crate::host::at_rest(),
+                pending_copies = crate::shadow::pending_copies(),
+                refused,
+                "write marks: not cleared, something may still need them"
+            );
+        }
+        return false;
+    }
+    // SAFETY: the marks' dwords; nothing on the card writes them now
+    // (no submission is unfinished).
+    unsafe { std::ptr::write_bytes(marks, 0, MEMORY_MARKS_DWORDS as usize) };
+    CLEARS[usize::from(why == Clear::Submission)].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// [`CLEARS`] since the last call: by the sweep, after submissions,
+/// refused.
+pub(crate) fn clear_counts() -> [u64; 3] {
+    CLEARS.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
+/// The promise a declaration of [`crate::shadow::Shadow::gpu_writes_marked`]
+/// makes: every GPU write the declared range can receive is a translated
+/// store or atomic at a raw title address, which marks its page. Views,
+/// root views the title binds, copies and steps of ours leave no mark, so
+/// their ranges go through `Shadow::gpu_writes`. Only this module can make
+/// one (the field is private), so no other site converts by accident.
+#[expect(dead_code, reason = "made when `Memory::small` converts, after the three-run check passes")]
+pub(crate) struct RawStoresOnly(());
 
 /// What a draw binds.
 pub(crate) struct Ready {
@@ -1360,6 +1423,21 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The marks are cleared only with every submission finished, nothing
+    /// in the air and no copy-back to come.
+    #[test]
+    fn marks_are_cleared_only_when_nothing_can_still_need_them() {
+        use super::may_clear;
+        assert!(may_clear((7, 7), true, 0));
+        // A submission started and not finished (on the card, or its
+        // synchronous copy-back not begun).
+        assert!(!may_clear((8, 7), true, 0));
+        // Flights in the air or being landed.
+        assert!(!may_clear((7, 7), false, 0));
+        // Finished, but a declared range is still to be compared.
+        assert!(!may_clear((7, 7), true, 1));
+    }
 
     /// The host reads the bit translated stores set
     /// (`victory_shader::emit::MEMORY_MARKS_BASE`), and takes a page it

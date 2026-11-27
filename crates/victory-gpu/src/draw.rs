@@ -2074,6 +2074,14 @@ impl State {
         };
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
+            // Shaders can store through this root view, and such stores
+            // leave no write mark: the copy is compared whole from now on,
+            // whether or not this draw declares its writes (as
+            // `descriptor::host::buffer_uav` does for views in a heap). Here
+            // and not in `HostHeap::raw_uav_at`, which also makes the views
+            // by which raw-address stores, which do mark, reach copies
+            // (`crate::memory`).
+            s.view_made();
             s.refresh(list, a, len);
             if writes {
                 #[cfg(feature = "diagnostics")]
