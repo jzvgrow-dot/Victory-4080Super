@@ -3193,6 +3193,7 @@ struct Sent {
     /// Its number among the submissions started.
     number: u64,
     card: Option<CardPlan>,
+    gpu_sync: Option<crate::gpu_sync::SubmissionPlan>,
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
@@ -3257,6 +3258,7 @@ struct Flight {
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
+    gpu_sync: Option<crate::gpu_sync::SubmissionPlan>,
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
@@ -4239,7 +4241,7 @@ struct RelayBack {
 fn relay_hand_back(back: &[Declared]) -> RelayBack {
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
-        if shadow.carded() {
+        if shadow.carded() || shadow.gpu_synced() {
             continue;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -4727,7 +4729,7 @@ fn hand_back(back: &[Declared]) {
         // threads), then the merges, in order, as below.
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
         for (shadow, declared) in back {
-            if shadow.carded() {
+            if shadow.carded() || shadow.gpu_synced() {
                 continue;
             }
             let mut sorted = declared.clone();
@@ -4758,8 +4760,8 @@ fn hand_back(back: &[Declared]) {
         return;
     }
     for (shadow, declared) in back {
-        if shadow.carded() {
-            // Done before (`Host::card_back`).
+        if shadow.carded() || shadow.gpu_synced() {
+            // Done before (`Host::card_back` / `crate::gpu_sync`).
             shadow.copy_back_done(declared);
             continue;
         }
@@ -5708,12 +5710,12 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>, texture_scratch: &mut crate::texback::Scratch) {
+    fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>, texture_scratch: &mut crate::texback::Scratch) {
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
-            let flights: Vec<&Flight> = items
-                .iter()
+            let mut flights: Vec<&mut Flight> = items
+                .iter_mut()
                 .filter_map(|l| match l {
                     Late::Run(flight) => Some(flight),
                     _ => None,
@@ -5736,7 +5738,7 @@ impl Host {
                 // (Each byte once: the ranges are joined.)
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {
-                    for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded()) {
+                    for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded() && !shadow.gpu_synced()) {
                         match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
                             Some((_, all)) => all.extend_from_slice(ranges),
                             None => back.push((shadow.clone(), ranges.clone())),
@@ -5751,6 +5753,11 @@ impl Host {
                         hand_back.look(crate::land::stat::SCAN_BESIDE);
                     }
                 });
+                for flight in &mut flights {
+                    if let Some(gs) = flight.gpu_sync.take() {
+                        crate::gpu_sync::finish_submission(self, gs);
+                    }
+                }
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
                 stage.next("landing: ranges done with");
@@ -6066,6 +6073,7 @@ impl Host {
                 lists,
                 order,
                 card: sent.card,
+                gpu_sync: sent.gpu_sync,
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
@@ -6123,6 +6131,7 @@ impl Host {
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
+                gpu_sync: sent.gpu_sync,
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
@@ -6167,7 +6176,7 @@ impl Host {
         let mut counted = false;
         let mut texture_scratch = crate::texback::Scratch::default();
         loop {
-            let items = {
+            let mut items = {
                 let mut line = line();
                 if line.line.is_empty() {
                     line.settling = false;
@@ -6234,12 +6243,15 @@ impl Host {
                 let copying = std::time::Instant::now();
                 let mut seen = std::collections::HashSet::new();
                 let mut back: Vec<Declared> = Vec::new();
-                for item in &items {
+                for item in &mut items {
                     let Late::Run(flight) = item else {
                         continue;
                     };
                     if let Some(card) = &flight.card {
                         self.card_back(card, submitted, &mut seen);
+                    }
+                    if let Some(gs) = flight.gpu_sync.take() {
+                        crate::gpu_sync::finish_submission(self, gs);
                     }
                     for (shadow, ranges) in &flight.back {
                         match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
@@ -6364,7 +6376,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
-        if !late {
+        if !late || (crate::gpu_sync::on() && crate::gpu_sync::needs_settle()) {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
@@ -6561,6 +6573,12 @@ impl Host {
         }
         let declared = declared_writes(runs);
         let card = self.card_before(&declared, &picked, flown);
+        let gpu_sync = if crate::gpu_sync::on() {
+            let sync_declared = crate::picked::with(declared.clone(), &picked.written);
+            crate::gpu_sync::prepare_submission(self, &sync_declared, &batch.placed)
+        } else {
+            None
+        };
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -6569,13 +6587,20 @@ impl Host {
         // Buffers decay to COMMON between ExecuteCommandLists calls. The
         // compare must start a new call in case a title list promoted one
         // to COPY_DEST. The trailing GPU timestamps still cover it.
-        let compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|check| {
+        let mut compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|check| {
             let at = lists.len();
             #[cfg(feature = "diagnostics")]
             marks.push((at, crate::copystat::Timed::Compare));
             lists.push(Some(check));
             at
         });
+        if let Some(post) = gpu_sync.as_ref().and_then(|g| g.post_list.clone()) {
+            let at = lists.len();
+            #[cfg(feature = "diagnostics")]
+            marks.push((at, crate::copystat::Timed::Compare));
+            lists.push(Some(post));
+            compare_at.get_or_insert(at);
+        }
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -6648,6 +6673,7 @@ impl Host {
             let sent = Sent {
                 number: this_submission,
                 card,
+                gpu_sync,
                 back,
                 own,
                 texture_back_ranges,
@@ -6781,6 +6807,9 @@ impl Host {
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+        }
+        if let Some(gs) = gpu_sync {
+            crate::gpu_sync::finish_submission(self, gs);
         }
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back);
