@@ -1204,6 +1204,40 @@ mod tests {
         }
     }
 
+    /// DexNom `ddb73326`'s case: blending off on the integer target only,
+    /// every other field (blend op, write mask) of every target kept, with
+    /// per-target and with shared blending.
+    #[test]
+    fn integer_target_bypasses_blending_and_preserves_mixed_target_masks() {
+        let t = targets(&[DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_B4G4R4A4_UNORM, DXGI_FORMAT_R8_UINT]);
+        let mut b = GraphicsState::default().blend;
+        b.IndependentBlendEnable = true.into();
+        for (i, target) in b.RenderTarget[..3].iter_mut().enumerate() {
+            target.BlendEnable = true.into();
+            target.BlendOp = D3D12_BLEND_OP_MAX;
+            target.RenderTargetWriteMask = [15, 15, 1][i];
+        }
+        let host = host_blend(&b, &t);
+        assert_eq!(host.RenderTarget[0..2], b.RenderTarget[0..2]);
+        let mut expected = b.RenderTarget[2];
+        expected.BlendEnable = false.into();
+        assert_eq!(host.RenderTarget[2], expected);
+
+        // Shared blending, the integer target first.
+        b.IndependentBlendEnable = false.into();
+        b.RenderTarget[0].RenderTargetWriteMask = 3;
+        let t = targets(&[DXGI_FORMAT_R8_UINT, DXGI_FORMAT_B4G4R4A4_UNORM, DXGI_FORMAT_R32_FLOAT]);
+        let host = host_blend(&b, &t);
+        assert!(host.IndependentBlendEnable.as_bool());
+        assert!(!host.RenderTarget[0].BlendEnable.as_bool());
+        assert_eq!(host.RenderTarget[0].RenderTargetWriteMask, 3);
+        for target in &host.RenderTarget[1..3] {
+            assert!(target.BlendEnable.as_bool());
+            assert_eq!(target.BlendOp, D3D12_BLEND_OP_MAX);
+            assert_eq!(target.RenderTargetWriteMask, 3);
+        }
+    }
+
     #[test]
     fn blend_states_without_integer_blending_are_kept() {
         // No integer target.
