@@ -830,11 +830,9 @@ static SL_SHUT_DOWN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 fn shutdown_sl() {
-    if !SL_SHUT_DOWN.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        if let Some(api) = api() {
-            // SAFETY: Streamline was started by `ensure_init`.
-            let _ = unsafe { (api.shutdown)() };
-        }
+    if !SL_SHUT_DOWN.swap(true, std::sync::atomic::Ordering::AcqRel) && let Some(api) = api() {
+        // SAFETY: Streamline was started by `ensure_init`.
+        let _ = unsafe { (api.shutdown)() };
     }
 }
 
@@ -1455,7 +1453,10 @@ pub fn evaluate_sr(inputs: &SrInputs) -> Result<(), String> {
 struct TaggedResources {
     // Owns the heap array the tags point into. Read by `present_fg`
     // for the tagged resources' formats; its job is keeping the memory
-    // alive for the tags' lifetime.
+    // alive for the tags' lifetime. Only the fg-dlssg build has a
+    // `present_fg`, so the field is unread — and the allow is too —
+    // in every other build.
+    #[cfg_attr(not(feature = "fg-dlssg"), allow(dead_code))]
     resources: Box<[Resource; 7]>,
     tags: [ResourceTag; 5],
 }
