@@ -345,38 +345,38 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
-    if size >= PAGE && layout.align() <= PAGE && watch_xmem_alloc() {
-        if let Some(total) = size.checked_add(PAGE) {
-            // SAFETY: 64 KiB-aligned write-watched private allocation with a
-            // leading 64 KiB page holding the `[usize::MAX, base]` header.
-            let base = unsafe {
-                VirtualAlloc(
-                    std::ptr::null(),
-                    total,
-                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-                    PAGE_READWRITE,
-                )
+    if size >= PAGE
+        && layout.align() <= PAGE
+        && watch_xmem_alloc()
+        && let Some(total) = size.checked_add(PAGE)
+    {
+        // SAFETY: 64 KiB-aligned write-watched private allocation with a
+        // leading 64 KiB page holding the `[usize::MAX, base]` header.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                total,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
+        if !base.is_null() {
+            victory_gpu::title_memory_allocated(base as usize, total);
+            // SAFETY: `total >= PAGE + size`, `HEADER <= PAGE`.
+            let user = unsafe {
+                let user = base.add(PAGE);
+                user.sub(HEADER).cast::<[usize; 2]>().write([usize::MAX, base as usize]);
+                user
+            };
+            if size >= MIB {
+                tracing::info!(
+                    at = format_args!("{user:p}"),
+                    size = format_args!("{size:#x}"),
+                    "XMemAllocDefault watched"
+                );
             }
-            .cast::<u8>();
-            if !base.is_null() {
-                victory_gpu::title_memory_allocated(base as usize, total);
-                // SAFETY: `total >= PAGE + size`, `HEADER <= PAGE`.
-                let user = unsafe {
-                    let user = base.add(PAGE);
-                    user.sub(HEADER)
-                        .cast::<[usize; 2]>()
-                        .write([usize::MAX, base as usize]);
-                    user
-                };
-                if size >= MIB {
-                    tracing::info!(
-                        at = format_args!("{user:p}"),
-                        size = format_args!("{size:#x}"),
-                        "XMemAllocDefault watched"
-                    );
-                }
-                return user.cast();
-            }
+            return user.cast();
         }
     }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
