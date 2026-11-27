@@ -1445,7 +1445,7 @@ unsafe fn shut_down_with(
                 );
             }
         }
-        let outcome = if ops.call_shutdown1 {
+        let teardown = if ops.call_shutdown1 {
             tracing::info!("DLSS: calling NGX Shutdown1");
             let mut remaining = 0u32;
             // SAFETY: NGX was started on `ops.device`; `&mut remaining` is
@@ -1467,7 +1467,7 @@ unsafe fn shut_down_with(
         state.ngx_gone.store(true, Ordering::Release);
         state.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
         drop(parameters);
-        outcome = Some(outcome);
+        outcome = Some(teardown);
     });
     outcome
 }
