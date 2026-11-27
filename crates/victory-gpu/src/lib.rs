@@ -15,9 +15,11 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-// On Windows with diagnostics, copystat counts allocations and uses this
-// same backend when the feature is enabled.
-#[cfg(all(feature = "mimalloc", not(all(windows, feature = "diagnostics"))))]
+// The Windows global allocator lives in copystat: its Counting allocator
+// is compiled into every Windows build and forwards to this same backend
+// when the feature is enabled (it only counts in diagnostics builds).
+// This one serves the other platforms, where copystat is not compiled.
+#[cfg(all(feature = "mimalloc", not(windows)))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
