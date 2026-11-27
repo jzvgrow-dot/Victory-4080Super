@@ -1848,12 +1848,18 @@ fn snapshots_kept() -> usize {
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
     const KEPT: usize = 512 << 20;
+    const KEPT_LIMITED: usize = 128 << 20;
+    let kept = if crate::residency::limited_host_ram() {
+        KEPT_LIMITED
+    } else {
+        KEPT
+    };
     let count = snapshots_kept();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     POOL_USED.store(crate::host::moment(), Ordering::Relaxed);
     pool.put(v);
     // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.keep_largest(count, KEPT);
+    let gone = pool.keep_largest(count, kept);
     drop(pool);
     drop(gone);
 }
