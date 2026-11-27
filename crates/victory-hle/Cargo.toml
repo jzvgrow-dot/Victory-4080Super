@@ -52,6 +52,10 @@ tracing-subscriber.workspace = true
 
 [features]
 mimalloc = ["victory-gpu/mimalloc"]
+# Frame-generation provider compiled into the build, forwarded to
+# victory-gpu (apps/victory selects one; the two are mutually exclusive).
+fg-ffx = ["victory-gpu/fg-ffx"]
+fg-dlssg = ["victory-gpu/fg-dlssg"]
 # Debugging switches (scripted keys and the like).
 diagnostics = [
     "victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows-core",

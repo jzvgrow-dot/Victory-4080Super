@@ -31,10 +31,12 @@ jobs:
       # (fg-dlssg vs fg-ffx, see apps/victory/src/main.rs), so `--all-features`
       # would trip the guard on purpose. Test each provider separately with
       # everything else on; the default-features run above covers fg-ffx.
+      # The dlssg runs need --no-default-features: the default is fg-ffx,
+      # and enabling both would trip the guard.
       - name: Clippy, diagnostics build (FFX frame generation)
         run: cargo clippy --workspace --all-targets --features diagnostics,mimalloc,host,fg-ffx --locked -- -D warnings
       - name: Clippy, diagnostics build (DLSS-G frame generation)
-        run: cargo clippy --workspace --all-targets --features diagnostics,mimalloc,host,fg-dlssg --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --no-default-features --features diagnostics,mimalloc,host,fg-dlssg --locked -- -D warnings
 
   test-default:
     name: Default tests
@@ -56,10 +58,11 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       # Same split as the Clippy diagnostics build above: one provider at a time.
+      # The dlssg run needs --no-default-features (the default is fg-ffx).
       - name: Diagnostics tests (FFX frame generation)
         run: cargo test --workspace --features diagnostics,mimalloc,host,fg-ffx --locked -- --test-threads=1
       - name: Diagnostics tests (DLSS-G frame generation)
-        run: cargo test --workspace --features diagnostics,mimalloc,host,fg-dlssg --locked -- --test-threads=1
+        run: cargo test --workspace --no-default-features --features diagnostics,mimalloc,host,fg-dlssg --locked -- --test-threads=1
 
   check:
     needs: [clippy, test-default, test-diagnostics]

@@ -29,8 +29,8 @@ tempfile.workspace = true
 # far). `fg-dlssg` selects Streamline DLSS-G instead; the two are
 # mutually exclusive by design (see the compile_error in src/main.rs).
 default = ["fg-ffx"]
-fg-ffx = ["victory-gpu/fg-ffx"]
-fg-dlssg = ["victory-gpu/fg-dlssg"]
+fg-ffx = ["victory-hle/fg-ffx"]
+fg-dlssg = ["victory-hle/fg-dlssg"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
