@@ -752,8 +752,10 @@ impl Buffers {
     }
 
     /// The menu, on the same texture as the HUD. The rows are read-only
-    /// status until Brief 29 wires their actions.
-    fn write_menu(&mut self, completed: u64, framegen: bool) -> Option<usize> {
+    /// status until Brief 29 wires their actions. The runtime framegen
+    /// state is unused here for now — the FRAME GEN row shows the compiled
+    /// provider — and is kept in the signature for Brief 29.
+    fn write_menu(&mut self, completed: u64, _framegen: bool) -> Option<usize> {
         let slot = free_upload(&self.upload_fences, self.turn, completed)?;
         let picture = paint_menu(crate::menu::selected())
             .pack(self.scale, self.format, self.pitch as usize);
