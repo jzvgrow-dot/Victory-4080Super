@@ -30,6 +30,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 // Only `present_fg` (fg-dlssg) names the swap chain or an HRESULT.
@@ -373,6 +374,10 @@ const REFLEX_MODE_LOW_LATENCY: u32 = 1;
 /// `sl::DLSSGMode::eOn` = 1 (eOff = 0, eAuto = 2, eDynamic = 3).
 #[cfg(feature = "fg-dlssg")]
 const DLSSG_MODE_ON: u32 = 1;
+/// `sl::DLSSGMode::eOff` = 0: the options are set with it when the menu
+/// turns frame generation off in a run that started with it.
+#[cfg(feature = "fg-dlssg")]
+const DLSSG_MODE_OFF: u32 = 0;
 /// `sl::PCLMarker::ePresentStart` = 4, `ePresentEnd` = 5 (sl_pcl.h).
 #[cfg(feature = "fg-dlssg")]
 const PCL_PRESENT_START: u32 = 4;
@@ -764,6 +769,83 @@ pub(crate) fn fg_active() -> bool {
     FG.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+/// The frame generation the menu asks for now, as frames shown for
+/// each one rendered: 0 (off) or 2 (2x, the only multiplier the
+/// providers here generate). `u32::MAX`: the menu has not spoken yet,
+/// and the start's own choice stands ([`fg_wanted`]).
+static FG_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Frames shown for each one rendered, as DLSS-G's state reported them
+/// after the last present; 0 until it reports.
+#[cfg(feature = "fg-dlssg")]
+static FG_PER: AtomicU32 = AtomicU32::new(0);
+
+/// What frame generation is asked for now: the menu's word once it has
+/// spoken, else the start's (the launcher's `VICTORY_MENU_FRAMEGEN`
+/// when it set one; `VICTORY_FRAMEGEN=1` on its own always meant 2x).
+pub(crate) fn fg_wanted() -> u32 {
+    match FG_WANTED.load(Ordering::Relaxed) {
+        u32::MAX => match std::env::var("VICTORY_MENU_FRAMEGEN").as_deref() {
+            Ok("0") => 0,
+            Ok(_) => 2,
+            Err(_) => {
+                if crate::framegen::requested() {
+                    2
+                } else {
+                    0
+                }
+            }
+        },
+        wanted => wanted,
+    }
+}
+
+/// The menu's change of the frame generation: off, or 2x (asked for
+/// more, 2x is what is generated: the providers here make one frame).
+pub(crate) fn set_framegen(times: u32) {
+    let times = if times == 0 { 0 } else { 2 };
+    if FG_WANTED.swap(times, Ordering::Relaxed) != times {
+        tracing::info!(times, "frame generation: the menu set the frames shown for each one rendered");
+    }
+}
+
+/// Whether a change of the frame generation in the menu shows at once:
+/// the provider is armed and presenting (it was asked for at the
+/// start, so its swap chain and state are there to change).
+pub(crate) fn framegen_live() -> bool {
+    #[cfg(feature = "fg-dlssg")]
+    {
+        fg_active()
+    }
+    #[cfg(all(feature = "fg-ffx", not(feature = "fg-dlssg")))]
+    {
+        crate::framegen::proxy_live()
+    }
+    #[cfg(all(not(feature = "fg-ffx"), not(feature = "fg-dlssg")))]
+    {
+        false
+    }
+}
+
+/// The frames shown for each one rendered, as the provider reports
+/// them; 1 while it generates none or has not said yet.
+pub(crate) fn shown_per_frame() -> u32 {
+    if fg_wanted() == 0 {
+        return 1;
+    }
+    #[cfg(feature = "fg-dlssg")]
+    if fg_active() {
+        return FG_PER.load(Ordering::Relaxed).max(1);
+    }
+    #[cfg(all(feature = "fg-ffx", not(feature = "fg-dlssg")))]
+    if let Some((rendered, presented)) = crate::framegen::frame_rates()
+        && rendered > 0.0
+    {
+        return (presented / rendered).round().max(1.0) as u32;
+    }
+    1
+}
+
 /// Whether `slInit` ran, and with the frame-generation features or
 /// not. `slInit` runs once per process: the first caller fixes the
 /// feature set, so a later caller that needs FG when init ran without
@@ -1046,7 +1128,10 @@ pub fn shutdown_fg() {}
 /// constants were set with, so the Reflex markers carry the frame
 /// index the constants expect. A present with no dispatch since the
 /// previous present reuses the same tags — the same frame re-presented
-/// (occlusion/resize), not a new frame.
+/// (occlusion/resize), not a new frame. The menu's off/on
+/// ([`fg_wanted`]) is read at each present: off sets the DLSS-G
+/// options with the mode off and presents plain until on is asked
+/// again.
 ///
 /// Order per the DLSS-G guide: pace with `slReflexSleep`, tag the
 /// last dispatch's resources, mark PresentStart, Present, mark
@@ -1108,12 +1193,16 @@ pub(crate) fn present_fg(
             return plain();
         }
     };
+    // The menu's word for this present: on (2x) or off, changed while
+    // the title runs. The options are set again when it (or the sizes)
+    // changes, with the mode it asks for.
+    let mode = if fg_wanted() == 0 { DLSSG_MODE_OFF } else { DLSSG_MODE_ON };
     let options_set_for = FG
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|fg| fg.options_set_for);
-    if options_set_for != Some((color_size, last.render_size, DLSSG_MODE_ON)) {
+    if options_set_for != Some((color_size, last.render_size, mode)) {
         let mut state = DlssGState {
             base: Base::new(DLSSG_STATE_GUID, 4),
             estimated_vram_usage_in_bytes: 0,
@@ -1136,15 +1225,15 @@ pub(crate) fn present_fg(
             return plain();
         }
         let frames = clamp_frames(1, state.num_frames_to_generate_max);
-        if frames == 0 {
+        if mode == DLSSG_MODE_ON && frames == 0 {
             tracing::warn!("Streamline FG: this device reports numFramesToGenerateMax 0; FG off");
             *FG.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return plain();
         }
         let options = DlssGOptions {
             base: Base::new(DLSSG_OPTIONS_GUID, 5),
-            mode: DLSSG_MODE_ON,
-            num_frames_to_generate: frames,
+            mode,
+            num_frames_to_generate: if mode == DLSSG_MODE_ON { frames } else { 0 },
             flags: 0,
             dynamic_res_width: 0,
             dynamic_res_height: 0,
@@ -1177,11 +1266,18 @@ pub(crate) fn present_fg(
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            fg.options_set_for = Some((color_size, last.render_size, DLSSG_MODE_ON));
+            fg.options_set_for = Some((color_size, last.render_size, mode));
         }
-        tracing::info!(
-            "Streamline FG: DLSS-G on, generating {frames} frame(s) per real frame (device max {max})"
-        );
+        if mode == DLSSG_MODE_ON {
+            tracing::info!(
+                "Streamline FG: DLSS-G on, generating {frames} frame(s) per real frame (device max {max})"
+            );
+        } else {
+            tracing::info!("Streamline FG: DLSS-G off (asked with the menu)");
+        }
+    }
+    if mode == DLSSG_MODE_OFF {
+        return plain();
     }
     // SAFETY: the token is the dispatch's, alive for this frame.
     let _ = unsafe { (fg_api.reflex_sleep)(last.token) };
@@ -1225,6 +1321,7 @@ pub(crate) fn present_fg(
             .as_mut()
     {
         fg.frames_generated += state.num_frames_actually_presented as u64;
+        FG_PER.store(state.num_frames_actually_presented.max(1), Ordering::Relaxed);
         if state.status & DLSSG_STATUS_FAIL_REFLEX != 0 && !fg.reflex_failure_logged {
             fg.reflex_failure_logged = true;
             tracing::warn!("Streamline FG: DLSS-G reports Reflex not detected at runtime");

@@ -151,6 +151,14 @@ pub(crate) fn frame_rates() -> Option<(f32, f32)> {
     (presented > 0.0).then_some((rendered, presented))
 }
 
+/// Whether the proxy swap chain is up (frame generation was asked for
+/// at the start and the provider made its chain): the settings menu
+/// can then change generation while the title runs.
+#[cfg(feature = "fg-ffx")]
+pub(crate) fn proxy_live() -> bool {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).swap_context != 0
+}
+
 const NO_RESOURCE: Resource = Resource {
     resource: null_mut(),
     description: [0; 8],
@@ -1005,6 +1013,9 @@ pub(crate) fn present(
     {
         return crate::streamline::present_fg(swap_chain, frame, token, allow_generation);
     }
+    // The settings menu's word on generation, changed while the title
+    // runs: off counts as the host's own disable below.
+    let allow_generation = allow_generation && crate::streamline::fg_wanted() != 0;
     let _sdk = SDK.lock().unwrap_or_else(|e| e.into_inner());
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let (enabled, disable) = match state.prepared.take() {

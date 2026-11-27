@@ -10137,6 +10137,17 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// The frame rate of the last second, in tenths of a frame a second:
+/// the settings menu's frame-rate line reads it (the meter counts the
+/// frames here; the menu is painted by the panel, which the meter is
+/// not part of).
+pub(crate) static METER_FPS_TENTHS: AtomicU32 = AtomicU32::new(0);
+
+/// The settings menu's live toggle of the F3 panel.
+pub(crate) fn set_panel_shown(on: bool) {
+    panel::set_shown(on);
+}
+
 struct Meter {
     last_present: windows::core::HRESULT,
     since: std::time::Instant,
@@ -10201,6 +10212,7 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
+        METER_FPS_TENTHS.store((fps * 10.0) as u32, Ordering::Relaxed);
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);

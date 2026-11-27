@@ -73,6 +73,12 @@ fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
+/// Set whether the panel is shown (the settings menu's live toggle of
+/// the F3 panel).
+pub(super) fn set_shown(on: bool) {
+    shown().store(on, Ordering::Relaxed);
+}
+
 /// F3 was pressed since the last call, with one of our windows in front.
 fn pressed() -> bool {
     static DOWN: AtomicBool = AtomicBool::new(false);
@@ -133,6 +139,17 @@ const fn glyph(c: u8) -> [u8; 7] {
         b'|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
         b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
         b':' => [0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0],
+        b'>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
+        b'<' => [0b00001, 0b00010, 0b00100, 0b01000, 0b00100, 0b00010, 0b00001],
+        b'*' => [0b00100, 0b10101, 0b01110, 0b00100, 0b01110, 0b10101, 0b00100],
+        b'(' => [0b00010, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00010],
+        b')' => [0b01000, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01000],
+        b',' => [0, 0, 0, 0, 0b01100, 0b00100, 0b01000],
+        b'!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
+        b'?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0, 0b00100],
+        b'=' => [0, 0, 0b11111, 0, 0b11111, 0, 0],
+        b'_' => [0, 0, 0, 0, 0, 0, 0b11111],
+        b'+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
         b' ' => [0; 7],
         _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
     }
@@ -578,22 +595,32 @@ fn output_card(c: &mut Canvas, measured: bool) {
     }
 }
 
-/// The menu, on the same canvas as the HUD: a title, the read-only status
-/// rows with the selected one marked, and the keys. The glyph set has no
-/// `>`, so the cursor is `|`. Rows stay read-only until Brief 29 wires
-/// their actions; Enter on one does nothing.
-fn paint_menu(selected: usize) -> Canvas {
+/// The settings menu, on the same canvas as the HUD: the menu's lines
+/// (`crate::menu`), with the picked one and the title in white and the
+/// note in amber. The frame-rate line is one line of text at the top.
+fn paint_menu(menu: &crate::menu::Menu) -> Canvas {
     let mut c = Canvas::new(BASE_W, BASE_H, BG);
     panel_frame(&mut c);
-    c.heading(14, 8, WHITE, "SUBLOW MENU");
-    c.text(14, 32, 2, MUTED, "F1 OR ESC CLOSES - UP AND DOWN MOVE");
-    for (i, row) in crate::menu::rows().iter().enumerate() {
-        let y = 62 + (i as u32) * 26;
-        let mark = if i == selected { "| " } else { "  " };
-        let color = if i == selected { WHITE } else { MUTED };
-        c.text(14, y, 2, color, &format!("{}{} - {}", mark, row.label, row.value));
+    let lines = menu.lines();
+    let note = lines.len() - 2;
+    for (i, line) in lines.iter().enumerate() {
+        let color = if i == 0 || i == menu.selected_line() {
+            WHITE
+        } else if i == note {
+            AMBER
+        } else {
+            MUTED
+        };
+        c.text(14, 14 + i as u32 * 15, 2, color, line);
     }
-    c.text(14, BASE_H - 24, 2, MUTED, "ROWS ARE READ-ONLY - ACTIONS LAND WITH BRIEF 29");
+    c
+}
+
+/// The frame-rate line's picture: the line's text at the top left of an
+/// otherwise plain canvas (only its strip is copied to the picture).
+fn paint_line(text: &str) -> Canvas {
+    let mut c = Canvas::new(BASE_W, BASE_H, BG);
+    c.text(8, 4, 2, WHITE, text);
     c
 }
 
@@ -751,14 +778,21 @@ impl Buffers {
         Some(slot)
     }
 
-    /// The menu, on the same texture as the HUD. The rows are read-only
-    /// status until Brief 29 wires their actions. The runtime framegen
-    /// state is unused here for now — the FRAME GEN row shows the compiled
-    /// provider — and is kept in the signature for Brief 29.
-    fn write_menu(&mut self, completed: u64, _framegen: bool) -> Option<usize> {
+    /// The settings menu, on the same texture as the HUD.
+    fn write_menu(&mut self, completed: u64, menu: &crate::menu::Menu) -> Option<usize> {
         let slot = free_upload(&self.upload_fences, self.turn, completed)?;
-        let picture = paint_menu(crate::menu::selected())
-            .pack(self.scale, self.format, self.pitch as usize);
+        let picture = paint_menu(menu).pack(self.scale, self.format, self.pitch as usize);
+        self.turn = slot;
+        // SAFETY: the mapping holds the picture and its previous GPU read has finished.
+        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[slot].1, picture.len()) };
+        Some(slot)
+    }
+
+    /// The frame-rate line, on the same texture: only its strip at the
+    /// top is copied to the picture.
+    fn write_line(&mut self, completed: u64, text: &str) -> Option<usize> {
+        let slot = free_upload(&self.upload_fences, self.turn, completed)?;
+        let picture = paint_line(text).pack(self.scale, self.format, self.pitch as usize);
         self.turn = slot;
         // SAFETY: the mapping holds the picture and its previous GPU read has finished.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[slot].1, picture.len()) };
@@ -806,6 +840,10 @@ pub(super) struct Panel {
     buffers: Option<Buffers>,
     ui: Option<PanelUi>,
     failed: bool,
+    /// The F1 settings menu (its state; painted on this panel's canvas).
+    menu: crate::menu::Menu,
+    /// The frame-rate line's text as the buffers hold it.
+    line_text: Option<String>,
 }
 
 impl Panel {
@@ -826,6 +864,8 @@ impl Panel {
             buffers: None,
             ui: None,
             failed: false,
+            menu: crate::menu::Menu::new(),
+            line_text: None,
         }
     }
 
@@ -835,30 +875,11 @@ impl Panel {
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
-        // The menu is independent of the panel: F1 toggles it and its keys
-        // are read even while the panel is hidden, so the menu can open
-        // from a clean picture.
-        if crate::menu::pressed() {
-            crate::menu::set_menu_open(!crate::menu::menu_open());
+        // The menu is independent of the panel: F1 toggles it and its
+        // keys are read even while the panel is hidden, so the menu can
+        // open from a clean picture.
+        if self.menu.frame() {
             self.changed = true;
-        }
-        if crate::menu::menu_open() {
-            match crate::menu::navigate() {
-                Some(crate::menu::Nav::Up) => {
-                    crate::menu::move_selection(false);
-                    self.changed = true;
-                }
-                Some(crate::menu::Nav::Down) => {
-                    crate::menu::move_selection(true);
-                    self.changed = true;
-                }
-                Some(crate::menu::Nav::Close) => {
-                    crate::menu::set_menu_open(false);
-                    self.changed = true;
-                }
-                // Rows are read-only until Brief 29 wires their actions.
-                Some(crate::menu::Nav::Select) | None => {}
-            }
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
@@ -973,11 +994,17 @@ impl Panel {
         self.last_size = (width, height);
         // The menu paints on its own: it opens from a clean picture, with
         // the panel hidden, and takes the texture over while it is open.
+        // With neither up, the frame-rate line may still be wanted.
         let menu_open = crate::menu::menu_open();
-        if (!shown().load(Ordering::Relaxed) && !menu_open) || self.failed {
+        let shown_now = shown().load(Ordering::Relaxed);
+        let line = if !menu_open && !shown_now { crate::menu::fps_line() } else { None };
+        if (!shown_now && !menu_open && line.is_none()) || self.failed {
             return None;
         }
-        let snap = if menu_open { None } else { Some(self.snap.as_ref()?) };
+        if line.is_none() {
+            self.line_text = None;
+        }
+        let snap = if menu_open || line.is_some() { None } else { Some(self.snap.as_ref()?) };
         let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
         let _ours = crate::replay::record::unrecorded();
@@ -996,7 +1023,11 @@ impl Panel {
         }
         let replace = self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale));
         // SAFETY: a nonblocking query on the same queue fence used by Host::submit.
-        let completed = if replace || self.changed { unsafe { host.fence.GetCompletedValue() } } else { 0 };
+        let completed = if replace || self.changed || self.line_text.as_deref() != line.as_deref() {
+            unsafe { host.fence.GetCompletedValue() }
+        } else {
+            0
+        };
         if completed == u64::MAX {
             // Device removal signals every fence. Stop using this device's resources.
             self.buffers = None;
@@ -1015,9 +1046,15 @@ impl Panel {
             self.changed = true;
         }
         let buffers = self.buffers.as_mut()?;
-        let upload = if self.changed {
+        let upload = if self.changed || self.line_text.as_deref() != line.as_deref() {
             if menu_open {
-                buffers.write_menu(completed, framegen)
+                buffers.write_menu(completed, &self.menu)
+            } else if let Some(text) = &line {
+                let slot = buffers.write_line(completed, text);
+                if slot.is_some() {
+                    self.line_text = Some(text.clone());
+                }
+                slot
             } else {
                 buffers.write(snap?, completed, framegen)
             }
@@ -1095,13 +1132,19 @@ impl Panel {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
-            let part = D3D12_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: w.min(width),
-                bottom: h.min(height),
-                back: 1,
+            let part = if let Some(text) = &line {
+                // Only the line's strip at the top of the box.
+                let w = ((text.len() as u32 * (GLYPH.0 + 1) * 2 + 16) * scale).min(w);
+                D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: (22 * scale).min(h), back: 1 }
+            } else {
+                D3D12_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: w.min(width),
+                    bottom: h.min(height),
+                    back: 1,
+                }
             };
             list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
             if framegen {
@@ -1141,13 +1184,32 @@ mod tests {
     /// Every character the HUD uses has its own picture, and no two look alike.
     #[test]
     fn characters_differ() {
-        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./-|%: ").collect();
+        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./-|%: ><*(),!?=+_").collect();
         for (i, a) in used.iter().enumerate() {
             assert_ne!(glyph(*a), glyph(b'#'), "{} has a picture", *a as char);
             assert!(glyph(*a).iter().all(|row| row >> GLYPH.0 == 0));
             for b in &used[i + 1..] {
                 assert_ne!(glyph(*a), glyph(*b), "{} {}", *a as char, *b as char);
             }
+        }
+    }
+
+    /// Every character the settings menu's lines use has a picture too.
+    #[test]
+    fn menu_lines_have_pictures() {
+        let mut menu = crate::menu::Menu::new();
+        // Every row picked in turn (the count is the menu's own; past
+        // the last row its window stops at the end).
+        for at in 0..64 {
+            menu.at = at;
+            for line in menu.lines() {
+                for c in line.bytes() {
+                    assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
+                }
+            }
+        }
+        for c in "FPS: 27.0  FG: 54.0".bytes() {
+            assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{}", c as char);
         }
     }
 

@@ -5,6 +5,7 @@
 # -Windowed     a window instead of the whole screen (full screen is the default)
 # -NoPanel      without the performance panel (on by default, F3 hides it while playing)
 # -SkipShaders  start even when the shader cache is cold (otherwise every shader is translated first)
+# -Preload      translate every shader first, then start (the F1 menu's PRELOAD SHADERS asks for it with VICTORY_PRELOAD=1)
 # -Console      series-x (the default) or series-s: the console the title takes this PC for
 # -FrameGen     frame generation with the compiled-in provider (AMD FFX in the default build; DLSS-G in a fg-dlssg build)
 # -Fsr / -Dlss  PC upscaling in Series S (quality, balanced or performance)
@@ -18,6 +19,8 @@
 # On a smaller NVIDIA PC, compare the same Series S scene after a fresh start
 # with one override at a time, e.g. -More @{VICTORY_LAND_THREADS='3'} for
 # copy-back work, or -More @{VICTORY_THIN_THREADS='6'} for list translation.
+# The F1 menu's saved settings (victory-settings.txt in the repo root) stand in for the options
+# below at every start: the menu writes that file, this script reads it.
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -26,6 +29,7 @@ param(
     [switch]$Windowed,
     [switch]$NoPanel,
     [switch]$SkipShaders,
+    [switch]$Preload,
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [switch]$FrameGen,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr,
@@ -36,6 +40,22 @@ param(
     [ValidateSet('auto', '7900xtx', '4070', '4070tisuper', '4080super', '4090', '3060', 'laptop')][string]$Machine = 'auto',
     [hashtable]$More = @{}
 )
+$preload = $Preload -or $env:VICTORY_PRELOAD -eq '1'
+# What the F1 menu saved: its own choices (VICTORY_MENU_...) stand in for this
+# script's options, and its switches go over the settings below. An empty
+# value unsets a switch.
+$menuFile = Join-Path (Split-Path $PSScriptRoot -Parent) 'victory-settings.txt'
+$menu = @{}
+if (Test-Path -LiteralPath $menuFile) {
+    foreach ($line in Get-Content -LiteralPath $menuFile) {
+        if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=\s*(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
+    }
+}
+if ($menu['VICTORY_MENU_CONSOLE'] -in 'series-x', 'series-s') { $Console = $menu['VICTORY_MENU_CONSOLE'] }
+$fgWanted = if ($menu['VICTORY_MENU_FRAMEGEN'] -in '0', '2') { $menu['VICTORY_MENU_FRAMEGEN'] } elseif ($FrameGen) { '2' } else { '0' }
+$fpsWanted = if ($menu['VICTORY_MENU_FPS'] -in '1000', '120', '60', '30') { [int]$menu['VICTORY_MENU_FPS'] } else { 0 }
+$dlssWanted = if ($menu['VICTORY_MENU_DLSS'] -in 'quality', 'balanced', 'performance', 'off') { $menu['VICTORY_MENU_DLSS'] } else { '' }
+$resWanted = if ($menu['VICTORY_MENU_RES'] -in '1440', '1080', '720', 'native') { $menu['VICTORY_MENU_RES'] } else { '' }
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
@@ -178,13 +198,46 @@ if (-not $Windowed) { $settings.VICTORY_FULLSCREEN = '1' }
 # The performance panel (FPS, frame times, GPU, CPU, VRAM, RAM) in the upper left
 # corner, so clips and screenshots show what the build runs at and on what PC.
 if (-not $NoPanel) { $settings.VICTORY_PANEL = '1' }
-if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1' }
+# The frame-rate line at the top of the picture while the panel and the menu
+# are down (the F1 menu's FPS AT THE TOP turns it off).
+$settings.VICTORY_FPS_LINE = '1'
+# Frame generation is Series S only here. It is armed when the start asks
+# for it (the menu's saved choice, or -FrameGen); a run that started with
+# it can be switched off and on from the F1 menu while playing.
+if ($fgWanted -eq '2' -and $Console -eq 'series-s') { $settings.VICTORY_FRAMEGEN = '1' }
 if ($Fsr -or $Dlss) { $settings.Remove('VICTORY_UPSCALER') }
 if ($Fsr) { $settings.VICTORY_FSR = $Fsr.ToLowerInvariant() }
 if ($Dlss) { $settings.VICTORY_DLSS = $Dlss.ToLowerInvariant() }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 if ($Dlss4K) { $settings.VICTORY_DLSS_4K = $Dlss4K.ToLowerInvariant() }
+# The F1 menu's saved choices stand in for the options above.
+if ($dlssWanted) {
+    if ($dlssWanted -eq 'off') { $settings.Remove('VICTORY_DLSS'); $settings.Remove('VICTORY_DLSS_4K') }
+    elseif ($Console -eq 'series-s') { $settings.VICTORY_DLSS = $dlssWanted }
+    else { $settings.VICTORY_DLSS_4K = $dlssWanted }
+}
+if ($resWanted) {
+    if ($resWanted -eq 'native') { $settings.Remove('VICTORY_OUTPUT') }
+    else { $settings.VICTORY_OUTPUT = @{ '1440' = '2560x1440'; '1080' = '1920x1080'; '720' = '1280x720' }[$resWanted] }
+}
+if ($fpsWanted -gt 0) { $settings.VICTORY_FRAME_INTERVAL_MS = @{ 1000 = '0'; 120 = '8.333'; 60 = '16.667'; 30 = '33.333' }[$fpsWanted] }
+# The menu's switches (not its own choices) go over the settings above;
+# an empty value unsets the switch.
+foreach ($k in $menu.Keys) {
+    if ($k -like 'VICTORY_MENU_*') { continue }
+    if ($menu[$k] -eq '') { $settings.Remove($k) } else { $settings[$k] = $menu[$k] }
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# What this start runs with, for the F1 menu: its own choices as they stand
+# now, the settings file, and how to start this script again.
+$settings.VICTORY_MENU_CONSOLE = $Console
+$settings.VICTORY_MENU_RES = switch ($settings.VICTORY_OUTPUT) { '2560x1440' { '1440' } '1920x1080' { '1080' } '1280x720' { '720' } default { 'native' } }
+$settings.VICTORY_MENU_DLSS = if ($Console -eq 'series-s') { if ($settings.VICTORY_DLSS) { $settings.VICTORY_DLSS } else { 'off' } } elseif ($settings.VICTORY_DLSS_4K) { $settings.VICTORY_DLSS_4K } else { 'off' }
+$settings.VICTORY_MENU_FRAMEGEN = $fgWanted
+$settings.VICTORY_MENU_FPS = if ($fpsWanted -gt 0) { [string]$fpsWanted } else { '1000' }
+$settings.VICTORY_MENU_FILE = $menuFile
+$settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
+$settings.VICTORY_MENU_ARGS = "-Exe '$Exe' -Console $Console -Build $Build -Machine $Machine"
 
 Write-Host "Settings for the $Machine$(if ($Safe) { ', safe' })$(if ($RayTracing) { ', with ray tracing' })."
 if ($Console -eq 'series-s' -and $Machine -in '4090', '4080super', 'laptop') {
@@ -241,13 +294,14 @@ try {
                 $shaders = Join-Path $cache.Matches[0].Groups[1].Value 'shaders'
                 $entries = Get-ChildItem -LiteralPath $shaders -File -Recurse -ErrorAction SilentlyContinue |
                     Where-Object { $_.Name -cmatch '^[0-9a-f]{62}$' } | Select-Object -First 1000
-                if (@($entries).Count -lt 1000) {
+                if ($preload -or @($entries).Count -lt 1000) {
                     $source = Split-Path -LiteralPath $Exe
                     $game = $config | Select-String '^game_dir\s*:\s*(.+)$' | Select-Object -First 1
                     if ($game -and (Test-Path -LiteralPath $game.Matches[0].Groups[1].Value -PathType Container)) {
                         $source = $game.Matches[0].Groups[1].Value
                     }
-                    Write-Host "The shader cache has fewer than 1,000 entries. Translating shaders before launch. Use -SkipShaders to start without this step."
+                    if ($preload) { Write-Host "Preloading shaders before launch (the F1 menu asked, or -Preload). This takes a while." }
+                    else { Write-Host "The shader cache has fewer than 1,000 entries. Translating shaders before launch. Use -SkipShaders to start without this step." }
                     & $victory shaders $source
                     if ($LASTEXITCODE -ne 0) { Write-Host "victory shaders ended with exit code $LASTEXITCODE; starting anyway." }
                 }

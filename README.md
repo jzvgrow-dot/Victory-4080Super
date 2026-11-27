@@ -79,7 +79,7 @@ The playtest logged a 17.0 FPS 1% low, a measure of its slowest frames, and peak
 
 Checkpoint retries worked after the boat ran aground. The HUD, minimap, mission prompts and pause menu were usable along the route.
 
-This clip shows the boat section with the diagnostics overlay. It displays frame times, draw counts, CPU and GPU load, and memory use. Press **F3** to toggle it in a diagnostics build. Press **F1** for the SubLow menu (`VICTORY_MENU=1` starts it open): while it is open the title sees no gameplay input, and its rows are read-only status for now — their actions land with the mod-menu design.
+This clip shows the boat section with the diagnostics overlay. It displays frame times, draw counts, CPU and GPU load, and memory use. Press **F3** to toggle it in a diagnostics build. Press **F1** for the settings menu (`VICTORY_MENU=1` starts it open): while it is open the title sees no gameplay input. Its rows are the run's real settings — the frame-rate line, the F3 panel and frame generation (in a run that started with it) change at once; the rest are saved to `victory-settings.txt` and apply at the next start, and **SAVE AND RESTART NOW** does both at once.
 
 https://github.com/user-attachments/assets/bd07891c-c53f-4f46-9b7e-80463c379b84
 
