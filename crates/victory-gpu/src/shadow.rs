@@ -4059,11 +4059,24 @@ pub(crate) fn window_use() -> [u64; 8] {
 fn window_budget() -> Option<u64> {
     static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
-        std::env::var("VICTORY_WINDOW_BUDGET_MB")
+        match std::env::var("VICTORY_WINDOW_BUDGET_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .map(|v| v.saturating_mul(1 << 20))
+        {
+            // Explicitly 0: today's sweep, no cap.
+            Some(0) => None,
+            Some(mb) => Some(mb.saturating_mul(1 << 20)),
+            // Unset: 2 GiB on a 32 GiB host, no cap elsewhere. The cap
+            // bites only in the Watch and High RAM bands; Calm is
+            // unchanged (see let_go_idle).
+            None => {
+                if crate::residency::limited_host_ram() {
+                    Some(2048 << 20)
+                } else {
+                    None
+                }
+            }
+        }
     })
 }
 
