@@ -1,31 +1,41 @@
 # Victory-4080Super
 
-**A fork of [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) that merges the best community optimizations for NVIDIA hardware — targeting a stable 30 FPS on an RTX 4080 Super (Ryzen 9 9950X, 32 GB DDR5).**
+A fork of [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) tuned for NVIDIA RTX cards — targeting a stable 30 FPS on an RTX 4080 Super (Ryzen 9 9950X, 32 GB DDR5).
 
-Base: Vice-Tay `2776268` (Nov 27, 2026). License: GPL-3.0.
+It follows Vice-Tay's `main` up to `2776268` (Nov 27, 2026) and adds the optimizations below. License: GPL-3.0.
 
-## What this fork contributes on top of Vice-Tay
+## State of this fork
 
-### 1. Raw write-marks — ported from [CRAZECRAZE/VIctory](https://github.com/CRAZECRAZE/VIctory/tree/raw-write-marks) (`f5bce0b67a`)
+**Not yet run on real hardware.** The first CI build is running; nothing has been measured on the 4080 Super yet. The target is 30 rendered FPS in the open world with correct visuals. The frame is CPU-bound in the translation layer — the 4080 Super sits idle waiting — so the work below is ordered by CPU-side wins first.
 
-The compatibility layer re-compares about 2.6 GB of game memory every frame to find what the guest wrote. That is pure CPU memory-bandwidth work — at 30 FPS it is roughly 78 GB/s of compare traffic, sitting inside the 33.7 ms CPU window that dominates the frame. Write-marks lets shaders flag the 64 KiB pages they actually write, so only those pages are compared. It is the single biggest CPU-side win available.
+Test machine: Windows 11, Ryzen 9 9950X, RTX 4080 Super 16 GB, 32 GB DDR5.
 
-- Ported here from Aviv's `raw-write-marks` branch, with author credit kept on the commit. Vice-Tay had removed the probe infrastructure the original was written against, so this was a genuine re-port across 9 files, not a clean cherry-pick.
-- **Status:** landed in the tree and off by default. It only takes effect once ranges are declared via `gpu_writes_marked` — that activation is validated with a three-run procedure (OFF baseline, check run, ON) before it is trusted.
+## What this fork changes over upstream
 
-### 2. Windows CI build
+**Write-marks.** The layer re-compares about 2.6 GB of game memory every frame to find what the guest wrote — pure CPU memory-bandwidth work, roughly 78 GB/s of compare traffic at 30 FPS, sitting inside the 33.7 ms CPU window that dominates the frame. This fork flags the 64 KiB pages actually written and compares only those. It is the single biggest CPU-side win available.
 
-`.github/workflows/build-windows.yml` builds the diag and release binaries on every push to `main`, so the fork is proven to compile.
+- Landed in the tree, off by default. It only takes effect once ranges are declared via `gpu_writes_marked` — that activation is validated with a three-run procedure (OFF baseline, check run, ON) before it is trusted.
+
+**Windows CI.** Every push to `main` builds the diag and release binaries on Windows, so the fork is proven to compile.
 
 ## What's next
 
 One merge at a time, each A/B-measured on the 4080 Super before the next lands:
 
-1. VIctory-NVIDIA — DLSS and Streamline frame generation, descriptor-heap rework, memory-compares-on-card
+1. DLSS and Streamline frame generation, descriptor-heap rework, memory-compares-on-card
 2. Belobug renderer patches, one at a time
-3. fxceless threading, Vice-Tay view dedup, cool_fox residency, and the rest of the queue
+3. Threading, view dedup, residency, and the rest of the queue
 
-The frame is CPU-bound in the translation layer — the 4080 Super sits idle waiting — so the queue is ordered by CPU-side wins first.
+## Credits
+
+- [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) is the base of this fork. GPL-3.0; so is this fork. Upstream's history is kept in the commit history.
+- The write-marks work came from [CRAZECRAZE/VIctory](https://github.com/CRAZECRAZE/VIctory/tree/raw-write-marks) (`f5bce0b67a`); its author is kept on the commit. Vice-Tay had removed the probe infrastructure it was written against, so it was re-ported across 9 files here.
+
+---
+
+## From Vice-Tay's README
+
+What follows is Vice-Tay's own README: what the project is, how to build it, and how to run it. Its measurements are on an RTX 4090 / Ryzen 9 9950X3D machine, not this fork's 4080 Super.
 
 # Vice-Tay
 
