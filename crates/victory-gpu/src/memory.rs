@@ -87,6 +87,30 @@ const ARENA: u64 = 64 << 20;
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
 const MOST: usize = 3 << 14;
+/// Pages held, at most, on a PC with 32 GiB of RAM or less (512 MiB).
+/// The arenas back every draw whose shader reads title memory by address,
+/// not only the builder's, so the cap is a RAM budget, not a builder gate:
+/// a builder-off open-world run holds 5 pages, and 8,192 is 1,600x that.
+/// `VICTORY_RT_ARENA_MB` overrides the cap, in MiB.
+const MOST_LIMITED: usize = 8 << 10;
+
+fn most() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        if let Some(mb) = std::env::var("VICTORY_RT_ARENA_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+        {
+            return (mb as usize) << 4;
+        }
+        if crate::residency::limited_host_ram() {
+            MOST_LIMITED
+        } else {
+            MOST
+        }
+    })
+}
 /// Pages of title memory with small title buffers in them, at most.
 const WINDOWS: usize = 512;
 /// The biggest packed structure taken for one.
@@ -484,9 +508,10 @@ impl Memory {
             }
             return false;
         }
-        if self.pages.len() >= MOST {
+        let limit = most();
+        if self.pages.len() >= limit {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
+            ONCE.call_once(|| tracing::warn!(limit, "title memory by address: no more pages are taken; others read zeros"));
             return false;
         }
         if let Some((copy, at)) = self.free.pop() {
