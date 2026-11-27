@@ -22,6 +22,8 @@
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(windows)]
+mod adapter;
+#[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
 mod lightprobe;
@@ -88,6 +90,8 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(windows)]
+mod residency_wddm;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
