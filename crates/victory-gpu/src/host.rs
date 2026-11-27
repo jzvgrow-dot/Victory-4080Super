@@ -3286,8 +3286,9 @@ struct Line {
     /// A settle has taken the line and is not done: a signal still goes
     /// behind it.
     settling: bool,
-    /// Something was settled away from a queue's own calls: the helper
-    /// thread looks at what queues hold.
+    /// Something was settled away from a queue's own calls, or `send_late`
+    /// left landed lists past `bury_lag`: the helper thread recycles landed
+    /// lists and looks at what queues hold.
     poke: bool,
     /// Host lists of settled flights, reset and given back outside the
     /// submission lock ([`land`]: a settle may run under a caller's own
@@ -3999,6 +4000,10 @@ mod landed_tests {
     }
 }
 
+/// Whether `victory-late-wait` is alive and serving `line.poke` requests so
+/// `send_late` can offload `land()` off the submitting thread.
+static LATE_HELPER_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
 /// at the next call that settles, and a title thread that polls such a
@@ -4014,6 +4019,7 @@ fn late_helper() {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
         return;
     };
+    LATE_HELPER_LIVE.store(true, Ordering::Release);
     loop {
         let target = {
             let mut line = line();
@@ -4496,7 +4502,7 @@ mod late_tests {
         producer.defer_read_back(readback, title.as_mut_ptr(), [16, 2, 32]);
         producer.close();
 
-        let (submitted, sent) = host.submit(&[&producer], &[], true).ahead.unwrap();
+        let (submitted, sent) = host.submit(&[&producer], &[], true, None, None).ahead.unwrap();
         // SAFETY: the submission lock is held and the event and fence are
         // ours. The test keeps the producer, upload and destination alive.
         unsafe {
@@ -5989,7 +5995,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) -> u64 {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        self.submit(runs, &[], false).fence
+        self.submit(runs, &[], false, None, None).fence
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -5997,7 +6003,7 @@ impl Host {
     /// when invoked from `VICTORY_THIN=1` worker threads. Settles in-flight
     /// GPU work and waits for the upload list's fence before returning.
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
-        let _ = self.submit(&[list], &[], false);
+        let _ = self.submit(&[list], &[], false, None, None);
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -6007,39 +6013,58 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
-        self.execute_parts(lists, order, &[]);
+        self.execute_parts_stamped(lists, order, &[], None);
     }
 
     /// [`Host::execute_late`] of parts of submissions in one: another begins
-    /// at each place of `order` in `parts` ([`joins`]).
-    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    /// at each place of `order` in `parts` ([`joins`]). `heap_sync` is an
+    /// optional enqueue-time heap-sync stamp (`descriptor::heap_sync_stamp`)
+    /// so back-to-back queued submissions share a single sync round.
+    pub(crate) fn execute_parts_stamped(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        parts: &[usize],
+        heap_sync: Option<u64>,
+    ) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
         }
         late_threads();
-        if let Some(cut) = {
+        let preplan = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            card_steps::cut_for(&runs)
-        } {
-            match split(lists, order, cut) {
-                Ok([(lists, order), (more, behind)]) => {
-                    let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
-                    let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
-                    self.execute_parts(lists, order, &first);
-                    self.execute_parts(more, behind, &second);
+            match card_steps::cut_or_plan(&runs) {
+                card_steps::CutOrPlan::Cut(cut) => {
+                    match split(lists, order, cut) {
+                        Ok([(lists, order), (more, behind)]) => {
+                            let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
+                            let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
+                            self.execute_parts_stamped(lists, order, &first, heap_sync);
+                            self.execute_parts_stamped(more, behind, &second, heap_sync);
+                        }
+                        Err((lists, order)) => self.send_late(lists, order, parts, heap_sync, None),
+                    }
+                    return;
                 }
-                Err((lists, order)) => self.send_late(lists, order, parts),
+                card_steps::CutOrPlan::Plan(plan) => Some(plan),
+                card_steps::CutOrPlan::None => None,
             }
-            return;
-        }
-        self.send_late(lists, order, parts);
+        };
+        self.send_late(lists, order, parts, heap_sync, preplan);
     }
 
-    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    fn send_late(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        parts: &[usize],
+        heap_sync: Option<u64>,
+        preplan: Option<card_steps::Preplan>,
+    ) {
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true).ahead
+            self.submit(&runs, parts, true, heap_sync, preplan).ahead
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -6088,8 +6113,23 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        if LATE_HELPER_LIVE.load(Ordering::Acquire) {
+            let wake = {
+                let mut line = line();
+                if line.landed.len() > bury_lag() as usize {
+                    line.poke = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if wake {
+                LINE_MOVED.notify_one();
+            }
+        } else {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -6100,7 +6140,7 @@ impl Host {
     /// fence covering the list in either case.
     fn execute_own(&self, list: &HostList) -> (u64, u64) {
         late_threads();
-        let Submission { fence, ahead: flight } = self.submit(&[list], &[], true);
+        let Submission { fence, ahead: flight } = self.submit(&[list], &[], true, None, None);
         let Some((submitted, sent)) = flight else {
             return (0, fence);
         };
@@ -6340,7 +6380,14 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
-    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Submission<'a> {
+    fn submit<'a>(
+        &'a self,
+        runs: &[&HostList],
+        parts: &[usize],
+        late: bool,
+        heap_sync: Option<u64>,
+        preplan: Option<card_steps::Preplan>,
+    ) -> Submission<'a> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6360,7 +6407,7 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let own = if late { self.card_steps(runs, preplan) } else { None };
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
@@ -6384,10 +6431,11 @@ impl Host {
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
         // Renderer port #7 (from renderer patch #4): the round asked for when
-        // the title submitted it, if that is known (`crate::port_journal`).
+        // the title submitted it, if that is known (`crate::port_journal`),
+        // otherwise the enqueue-time `heap_sync` stamp (`SyncRounds`).
         let heaps_on = crate::port_journal::on();
         let heaps_synced = match crate::port_journal::needed() {
-            0 => crate::descriptor::begin_sync_heaps(),
+            0 => crate::descriptor::begin_sync_heaps_for(heap_sync),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
         };
         // That list runs first, and is one of the submission's from here on.
