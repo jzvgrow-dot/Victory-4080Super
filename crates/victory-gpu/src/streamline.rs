@@ -31,7 +31,8 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
+use windows::core::Interface;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
     LoadLibraryExW,
@@ -665,7 +666,6 @@ fn to_resource(ptr: *mut c_void, state: u32) -> Result<Resource, String> {
     if ptr.is_null() {
         return Err("a tagged resource is null".into());
     }
-    use windows::core::Interface;
     // SAFETY: a live title resource, alive for the dispatch; the
     // ManuallyDrop means no reference is released through it.
     let resource = unsafe {
@@ -769,7 +769,6 @@ pub(crate) fn evaluate_sr(inputs: &SrInputs) -> Result<(), String> {
         options.sharpness = optimal.optimal_sharpness;
         // HDR is read off the colour resource's own format.
         let color_format = {
-            use windows::core::Interface;
             // SAFETY: as in `to_resource`.
             let resource = unsafe {
                 std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(
