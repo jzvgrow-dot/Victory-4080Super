@@ -12339,7 +12339,7 @@ mod refresh_tests {
 
 #[cfg(test)]
 mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at the top of this file
-    use super::{Batch, RamBand, TitleWrite, ram_band};
+    use super::{Batch, Deferred, RamBand, TitleWrite, ram_band};
     use std::sync::Arc;
 
     #[test]
