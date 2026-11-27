@@ -6,15 +6,15 @@ It follows Vice-Tay's `main` up to `2776268` (Nov 27, 2026) and adds the optimiz
 
 ## State of this fork
 
-**Not yet run on real hardware.** The first CI build is running; nothing has been measured on the 4080 Super yet. The target is 30 rendered FPS in the open world with correct visuals. The frame is CPU-bound in the translation layer — the 4080 Super sits idle waiting — so the work below is ordered by CPU-side wins first.
+**Not yet run on real hardware.** The Windows build passes in CI; nothing has been measured on the 4080 Super yet. The target is 30 rendered FPS in the open world with correct visuals. The frame is CPU-bound in the translation layer — 33.7 ms of the 47.3 ms frame is CPU-side preparing — but the GPU is not idle: the near-zero GPU time in the logs is a Series S logging fault, and the same baseline showed 86% GPU load on an RTX 4090. The 4080 Super is slower, so the GPU becomes a second bottleneck once CPU prep drops. The memory footprint is already over target too: the baseline peaked at 24.1 GB of game memory and a 27.4 GB working set.
 
 Test machine: Windows 11, Ryzen 9 9950X, RTX 4080 Super 16 GB, 32 GB DDR5.
 
 ## What this fork changes over upstream
 
-**Write-marks.** The layer re-compares about 2.6 GB of game memory every frame to find what the guest wrote — pure CPU memory-bandwidth work, roughly 78 GB/s of compare traffic at 30 FPS, sitting inside the 33.7 ms CPU window that dominates the frame. This fork flags the 64 KiB pages actually written and compares only those. It is the single biggest CPU-side win available.
+**Write-marks.** The layer compares about 375 MB of game memory every frame across ~7,024 declared ranges to find what the guest wrote (12.6 ms, 29.9 MB copied back per frame on the Series S baseline) — CPU work inside the 33.7 ms preparing window. This fork flags the 64 KiB pages actually written and compares only those. It is a small, targeted win: only one declaration site (`memory.rs:813`, the RT-builder size outputs) can ever use it, and only after a fix for stores through root views, which currently go unmarked.
 
-- Landed in the tree, off by default. It only takes effect once ranges are declared via `gpu_writes_marked` — that activation is validated with a three-run procedure (OFF baseline, check run, ON) before it is trusted.
+- Landed in the tree, off by default. It only takes effect once ranges are declared via `gpu_writes_marked` — that activation is validated with a three-run procedure (OFF baseline, check run, ON) before it is trusted. The check run must show memory actually skipped, or it proves nothing.
 
 **Windows CI.** Every push to `main` builds the diag and release binaries on Windows, so the fork is proven to compile.
 
@@ -22,9 +22,9 @@ Test machine: Windows 11, Ryzen 9 9950X, RTX 4080 Super 16 GB, 32 GB DDR5.
 
 One merge at a time, each A/B-measured on the 4080 Super before the next lands:
 
-1. DLSS and Streamline frame generation, descriptor-heap rework, memory-compares-on-card
+1. DLSS and Streamline frame generation, descriptor-heap rework
 2. Belobug renderer patches — already in the tree, off by default; enable and bench one at a time (Port 5's headline win mostly doesn't apply on NVIDIA)
-3. Threading, view dedup, residency, and the rest of the queue
+3. Submit-path cuts (refresh/flush batching, per-list summaries), memory footprint (root-UAV declarations, snapshot pool, window budget), threading, view dedup, and the rest of the queue
 
 ## Credits
 
