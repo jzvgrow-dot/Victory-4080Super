@@ -79,15 +79,28 @@ fn stream_on() -> bool {
 type TLog = std::sync::Mutex<std::io::BufWriter<std::fs::File>>;
 
 fn tlog() -> Option<&'static TLog> {
-    static LOG: std::sync::OnceLock<Option<TLog>> = std::sync::OnceLock::new();
-    LOG.get_or_init(|| {
-        let path = std::env::var_os("VICTORY_DSTORAGE_LOG")?;
-        // Append only: the HLE stream log creates/truncates the file; T
-        // lines join the same file so R and T lines share one clock.
-        let file = std::fs::OpenOptions::new().append(true).open(path).ok()?;
-        Some(std::sync::Mutex::new(std::io::BufWriter::with_capacity(1 << 16, file)))
-    })
-    .as_ref()
+    static LOG: std::sync::OnceLock<TLog> = std::sync::OnceLock::new();
+    if let Some(log) = LOG.get() {
+        return Some(log);
+    }
+    let path = std::env::var_os("VICTORY_DSTORAGE_LOG")?;
+    // Append + create: the HLE stream log creates/truncates the file, but
+    // it does so lazily too - if the first T line lands before that create,
+    // an append-only open fails on the missing path. Creating here is safe
+    // (append mode never truncates; a later HLE create can only drop T
+    // lines written before it, never silence the process). A failed open
+    // is NOT cached: LOG stays unset and the next call retries, instead of
+    // one early failure muting every T line for the process's life.
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .ok()?;
+    let log = std::sync::Mutex::new(std::io::BufWriter::with_capacity(1 << 16, file));
+    // A racing thread may have set LOG first; either handle appends to the
+    // same file, so keeping theirs is fine.
+    let _ = LOG.set(log);
+    LOG.get()
 }
 
 /// Milliseconds since the Unix epoch (the stream log's clock).
