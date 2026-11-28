@@ -83,14 +83,18 @@ fn tlog() -> Option<&'static TLog> {
     if let Some(log) = LOG.get() {
         return Some(log);
     }
-    let path = std::env::var_os("VICTORY_DSTORAGE_LOG")?;
-    // Append + create: the HLE stream log creates/truncates the file, but
-    // it does so lazily too - if the first T line lands before that create,
-    // an append-only open fails on the missing path. Creating here is safe
-    // (append mode never truncates; a later HLE create can only drop T
-    // lines written before it, never silence the process). A failed open
-    // is NOT cached: LOG stays unset and the next call retries, instead of
-    // one early failure muting every T line for the process's life.
+    let mut path = std::env::var_os("VICTORY_DSTORAGE_LOG")?;
+    // T lines go to their OWN file (the stream path plus ".t"). Sharing
+    // the HLE stream log's file does not work: that log is a File::create
+    // handle behind a buffered writer whose stored offset lags every
+    // append made through this handle, so its next flush overwrites the
+    // T lines in the region it covers - in runs 15/17/19 the only T lines
+    // that survived sat at end-of-file after the HLE writer's last flush
+    // (run 19: 0 of 12k+ waited samples). A separate file has no shared
+    // offset at all. Append + create, and a failed open is NOT cached:
+    // LOG stays unset and the next call retries, instead of one early
+    // failure muting every T line for the process's life.
+    path.push(".t");
     let file = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
