@@ -4457,7 +4457,14 @@ impl Shadow {
             let len = len.min(self.left(address));
             PLACED_WRITES[0].fetch_add(1, Ordering::Relaxed);
             PLACED_WRITES[1].fetch_add(len, Ordering::Relaxed);
-            list.forget_placed_constants(address as usize, len as usize);
+            if list.placed_constants_on() {
+                list.forget_placed_constants(address as usize, len as usize);
+            } else {
+                // No snapshot exists for a placed shadow, so written is
+                // not set; the deferred GPU write alone makes a later CPU
+                // copy wait on the flight that wrote this range.
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);

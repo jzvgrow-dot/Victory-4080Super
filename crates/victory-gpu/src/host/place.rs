@@ -97,7 +97,7 @@ pub(super) fn constant_snapshots_line(frames: f64) {
     }
 }
 
-fn placed_constants_on() -> bool {
+pub(super) fn placed_constants_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_CONSTANTS"))
 }
