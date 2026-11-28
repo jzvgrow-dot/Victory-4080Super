@@ -561,7 +561,7 @@ fn fault_write(buf: &FaultBuf) {
         windows_sys::Win32::Storage::FileSystem::WriteFile(
             handle,
             buf.bytes[..buf.len].as_ptr().cast(),
-            buf.len() as u32,
+            buf.len as u32,
             &mut written,
             std::ptr::null_mut(),
         );
