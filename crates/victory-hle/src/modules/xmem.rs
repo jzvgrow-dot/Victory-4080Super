@@ -1191,11 +1191,11 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
 /// of the GPU's page-mapping copies ([`map_alias`]; calls and milliseconds);
 /// and by system call (unmap, split, map, commit) how many and their
 /// milliseconds.
-static MAPPING: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+static MAPPING: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 pub(crate) fn map_costs() -> Option<String> {
-    let n: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
-    let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
+    let n: [u64; 16] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
+    let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14 | 15);
     (n[0] + n[5] > 0).then(|| {
         let all: Vec<String> = n
             .iter()
@@ -1226,6 +1226,14 @@ fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
     MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
     MAPPING[call as usize + 1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     done
+}
+
+/// Brief 52 B4: adds a MAPPING write-lock acquisition wait (ns) to
+/// MAPPING[15], the M line's appended alias lock wait field.
+fn alias_lock_wait(from: std::time::Instant) {
+    if super::dstorage::stream_log::on() {
+        MAPPING[15].fetch_add(from.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Counts a mapping call when dropped.
@@ -1521,7 +1529,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _busy = Busy::begin();
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
+    let remap_from = std::time::Instant::now();
     let _changing = victory_gpu::title_memory_remapping();
+    alias_lock_wait(remap_from);
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1574,7 +1584,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
+        let remap_from = std::time::Instant::now();
         let _changing = victory_gpu::title_memory_remapping();
+        alias_lock_wait(remap_from);
         ok &= change(&mut physical, ops);
     }
     ok

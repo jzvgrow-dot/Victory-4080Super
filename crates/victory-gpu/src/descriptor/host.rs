@@ -1091,6 +1091,13 @@ struct Waiting {
     /// waited (Brief 46): 0 none. `landed_at`, else `noticed_at`, is the
     /// split point between WaitedBytes and WaitedUs.
     landed_at: u64,
+    /// When the slot was first uploaded since `since` (Brief 52 Spec A):
+    /// 0 = no upload yet in this wait.
+    first_up: u64,
+    /// Uploads since `since` (saturating).
+    ups: u16,
+    /// Whether the last upload was whole.
+    whole: bool,
 }
 
 /// The queue of title slots whose texture view waits to be brought up to
@@ -1211,23 +1218,23 @@ impl TextureQueue {
             return;
         }
         let write = self.next_revision();
-        let (since, waited, away, noticed_at, landed_at) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away, noticed_at, landed_at });
+        let (since, waited, away, noticed_at, landed_at, first_up, ups, whole) = self.kept(index);
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away, noticed_at, landed_at, first_up, ups, whole });
     }
 
     /// What a slot written again keeps of its wait.
-    fn kept(&self, index: u32) -> (u64, bool, u64, u64, u64) {
+    fn kept(&self, index: u32) -> (u64, bool, u64, u64, u64, u64, u16, bool) {
         self.slots.get(&index).map_or_else(
-            || (crate::host::now_ms(), false, 0, 0, 0),
-            |w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away, w.noticed_at, w.landed_at),
+            || (crate::host::now_ms(), false, 0, 0, 0, 0, 0, false),
+            |w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away, w.noticed_at, w.landed_at, w.first_up, w.ups, w.whole),
         )
     }
 
     /// When slot `index` began to wait, whether it waited for its memory,
     /// when a look last found that away, and the Brief 46 split stamps
     /// (last notice, last landing).
-    fn since(&self, index: u32) -> Option<(u64, bool, u64, u64, u64)> {
-        self.slots.get(&index).map(|w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away, w.noticed_at, w.landed_at))
+    fn since(&self, index: u32) -> Option<(u64, bool, u64, u64, u64, u64, u16, bool)> {
+        self.slots.get(&index).map(|w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away, w.noticed_at, w.landed_at, w.first_up, w.ups, w.whole))
     }
 
     /// A landing covered bytes of slot `index` while it waited: stamp it
@@ -1429,6 +1436,9 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.reschedule(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            if w.first_up == 0 { w.first_up = crate::host::now_ms(); }
+            w.ups = w.ups.saturating_add(1);
+            w.whole = false;
         }
     }
 
@@ -1441,6 +1451,11 @@ impl TextureQueue {
         if let Some(w) = self.reschedule(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
+            if looks == 0 {
+                if w.first_up == 0 { w.first_up = crate::host::now_ms(); }
+                w.ups = w.ups.saturating_add(1);
+                w.whole = true;
+            }
         }
     }
 
@@ -1457,11 +1472,11 @@ impl TextureQueue {
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
         let write = self.next_revision();
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        let (since, waited, away, noticed_at, landed_at) = self.kept(index);
+        let (since, waited, away, noticed_at, landed_at, first_up, ups, whole) = self.kept(index);
         // A notice that makes a waiting slot due is its memory being
         // there (Brief 46 split point), unless a landing already stamped it.
         let noticed_at = if waited { crate::host::now_ms() } else { noticed_at };
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away, noticed_at, landed_at });
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away, noticed_at, landed_at, first_up, ups, whole });
     }
 
     /// Slot `index` is waiting for its memory (looked at, none of it
@@ -2457,7 +2472,7 @@ impl HostHeap {
     /// was brought up to date: due again from frame `again` (uploaded with
     /// that many bytes of its memory there, not all), or not until the
     /// slot is written again.
-    pub(crate) fn texture_slot_since(&self, index: u32) -> Option<(u64, bool, u64, u64, u64)> {
+    pub(crate) fn texture_slot_since(&self, index: u32) -> Option<(u64, bool, u64, u64, u64, u64, u16, bool)> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).since(index)
     }
 
@@ -6705,6 +6720,45 @@ mod tests {
         assert_eq!(slots(4, 1), [9]);
         assert_eq!(slots(5, 1), [19]);
         assert!(slots(5, 0).is_empty());
+    }
+
+    /// Brief 52 Spec A: a slot that has only waited (write -> later ->
+    /// changed, no upload hand-back) keeps first_up == 0, ups == 0.
+    #[test]
+    fn waited_slot_without_an_upload_has_no_first_up() {
+        let mut q = TextureQueue::default();
+        q.written(5, 1, 0, false);
+        let write = q.due(1, 10)[0].1;
+        q.later(5, write, 1, 256);
+        q.changed(5, 2, 0);
+        let s = q.since(5).unwrap();
+        assert_eq!(s.5, 0, "first_up stays 0 with no upload");
+        assert_eq!(s.6, 0, "ups stays 0 with no upload");
+        assert!(!s.7, "whole stays false with no upload");
+    }
+
+    /// Brief 52 Spec A: a whole upload (recheck with looks == 0) marks
+    /// the wait: after a following changed, ups == 1 and whole is true;
+    /// a recheck with looks >= 1 is not an upload and marks nothing.
+    #[test]
+    fn whole_upload_marks_first_up_and_ups() {
+        let mut q = TextureQueue::default();
+        q.written(6, 1, 0, false);
+        let write = q.due(1, 10)[0].1;
+        q.recheck(6, write, 10, (16, 8), 1, 0, 4);
+        q.changed(6, 2, 0);
+        let s = q.since(6).unwrap();
+        assert_ne!(s.5, 0, "first_up is stamped by a whole upload");
+        assert_eq!(s.6, 1, "ups counts the whole upload");
+        assert!(s.7, "whole is true after a whole upload");
+        // A fingerprint look (looks >= 1) is not an upload.
+        let mut q2 = TextureQueue::default();
+        q2.written(7, 1, 0, false);
+        let write2 = q2.due(1, 10)[0].1;
+        q2.recheck(7, write2, 10, (16, 8), 1, 3, 4);
+        let s2 = q2.since(7).unwrap();
+        assert_eq!(s2.5, 0);
+        assert_eq!(s2.6, 0);
     }
 
     #[test]

@@ -776,20 +776,27 @@ pub(crate) mod stream_log {
         // and the first title address showing those bytes now for a page
         // destination. Computed only here, after the `on()` early return
         // above, so it costs nothing when the stream log is off.
-        let (kind, first, shown) = if r.options & PAGE_DESTINATION != 0 {
+        let (kind, first, shown, runs) = if r.options & PAGE_DESTINATION != 0 {
             let offset = (r.page_offset & 0xFFFF) as usize;
             let len = r.destination_size as usize;
             let pages = read_list(r.destination as *const usize, offset, len);
             let first_page = pages.first().copied().unwrap_or(0);
-            let shown = super::super::xmem::shown_at(&pages, offset, len)
-                .first()
-                .map_or(0, |(at, _)| *at);
-            ("P", first_page, shown)
+            // Brief 52 B1: every shown run as at:bytes hex, capped at 8
+            // with +N for the rest, so a join does not silently miss when
+            // the first shown run is the pool copy.
+            let all = super::super::xmem::shown_at(&pages, offset, len);
+            let shown = all.first().map_or(0, |(at, _)| *at);
+            let mut runs: Vec<String> =
+                all.iter().take(8).map(|(at, bytes)| format!("{at:x}:{bytes:x}")).collect();
+            if all.len() > 8 {
+                runs.push(format!("+{}", all.len() - 8));
+            }
+            ("P", first_page, shown, runs.join(","))
         } else {
-            ("A", r.destination as usize, 0)
+            ("A", r.destination as usize, 0, String::new())
         };
         line(format_args!(
-            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}\t{kind}\t{:x}\t{:x}",
+            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}\t{kind}\t{:x}\t{:x}\t{runs}\t{}",
             job.lane,
             job.seq,
             r.source as usize,
@@ -802,7 +809,8 @@ pub(crate) mod stream_log {
             ago(Some(started)),
             result.err().unwrap_or(0),
             first,
-            shown
+            shown,
+            ago(job.note.admitted)
         ));
     }
 }
@@ -1102,6 +1110,9 @@ struct Note {
     at_enqueue: u64,
     submitted: Option<std::time::Instant>,
     at_submit: u64,
+    /// When queue() admitted the command after any queue-full wait
+    /// (Brief 52 B2); stream log only.
+    admitted: Option<std::time::Instant>,
     /// Started before the title's submit.
     early: bool,
 }
@@ -1376,6 +1387,13 @@ fn queue(this: QueueRef, command: Command) {
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
+    // Brief 52 B2: stamp admission (after the queue-full wait above),
+    // stream log only.
+    if stream_log::on() {
+        if let Command::Read(read) = &mut command {
+            read.note.admitted = Some(std::time::Instant::now());
+        }
+    }
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);

@@ -3216,7 +3216,7 @@ impl State {
                 }
                 sync.publish.push((index, handle, key));
             }
-            if let Some((since, waited, away, noticed_at, landed_at)) = host.texture_slot_since(index) {
+            if let Some((since, waited, away, noticed_at, landed_at, first_up, ups, whole)) = host.texture_slot_since(index) {
                 use crate::texlate::{Kind, note, note_ms};
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
@@ -3229,8 +3229,18 @@ impl State {
                         note_ms(Kind::WaitedBytes, ready_at - since);
                         note(Kind::WaitedUs, ready_at);
                     }
+                    // Brief 52 Spec A: partition Waited by upload history.
+                    if first_up == 0 {
+                        note(Kind::First, since);
+                        if ready_at > since {
+                            note_ms(Kind::FirstBytes, ready_at - since);
+                            note(Kind::FirstUs, ready_at);
+                        }
+                    } else {
+                        note(Kind::Again, since);
+                    }
                     let (start, span) = host.texture_slot_span(index).unwrap_or((0, 0));
-                    crate::texlate::tline(Kind::Waited, start, span, since, noticed_at, landed_at);
+                    crate::texlate::tline(Kind::Waited, start, span, since, noticed_at, landed_at, ups, first_up, whole);
                 }
             }
             if shows_other && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {

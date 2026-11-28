@@ -34,9 +34,17 @@ pub(crate) enum Kind {
     /// The part of a waited slot's wait after its memory was there, to
     /// its upload: our time. Per sample, WaitedBytes + WaitedUs = Waited.
     WaitedUs = 7,
+    /// Waited samples with no upload yet in this wait (Brief 52 Spec A).
+    First = 8,
+    /// The Brief 46 split of First, before its memory was there.
+    FirstBytes = 9,
+    /// The Brief 46 split of First, after its memory was there.
+    FirstUs = 10,
+    /// Waited samples already uploaded once in this wait.
+    Again = 11,
 }
 
-const KINDS: usize = 8;
+const KINDS: usize = 12;
 /// Upper bounds of the buckets, in ms (the last is open).
 const BOUNDS: [u64; 16] = [16, 33, 66, 100, 166, 250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000, u64::MAX];
 
@@ -96,7 +104,7 @@ fn unix_ms() -> u64 {
 /// offset measured at write time; 0 stays 0 = unstamped). Zero cost when
 /// the stream log is off. For Full, span/noticed/landed are 0: the partly
 /// map carries only the start and since.
-pub(crate) fn tline(kind: Kind, start: u64, span: u64, since: u64, noticed_at: u64, landed_at: u64) {
+pub(crate) fn tline(kind: Kind, start: u64, span: u64, since: u64, noticed_at: u64, landed_at: u64, ups: u16, first_up: u64, whole: bool) {
     if !stream_on() {
         return;
     }
@@ -111,7 +119,7 @@ pub(crate) fn tline(kind: Kind, start: u64, span: u64, since: u64, noticed_at: u
         _ => return,
     };
     let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = writeln!(log, "T\t{name}\t{start:x}\t{span}\t{}\t{}\t{}\t{shown}", conv(since), conv(noticed_at), conv(landed_at));
+    let _ = writeln!(log, "T\t{name}\t{start:x}\t{span}\t{}\t{}\t{}\t{shown}\t{ups}\t{}\t{}", conv(since), conv(noticed_at), conv(landed_at), conv(first_up), whole as u8);
     let _ = log.flush();
 }
 
@@ -126,7 +134,7 @@ pub(crate) fn viewed(texture: usize, first: u32) {
     if first == 0 {
         if let Some(since) = partly.remove(&texture) {
             note(Kind::Full, since);
-            tline(Kind::Full, texture as u64, 0, since, 0, 0);
+            tline(Kind::Full, texture as u64, 0, since, 0, 0, 0, 0, false);
         }
     } else if partly.len() < 1 << 20 {
         partly.entry(texture).or_insert_with(crate::host::now_ms);
@@ -139,7 +147,7 @@ pub(crate) fn whole(texture: usize) {
     let since = PARTLY.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|p| p.remove(&texture));
     if let Some(since) = since {
         note(Kind::Full, since);
-        tline(Kind::Full, texture as u64, 0, since, 0, 0);
+        tline(Kind::Full, texture as u64, 0, since, 0, 0, 0, 0, false);
     }
 }
 
@@ -162,7 +170,7 @@ fn under(counts: &[u64], share: f64) -> String {
         seen += c;
         if seen >= want {
             return match BOUNDS[i] {
-                u64::MAX => ">32 s".into(),
+                u64::MAX => ">128 s".into(),
                 b => format!("<{b} ms"),
             };
         }
@@ -182,6 +190,10 @@ pub(crate) fn line() -> String {
         "last look that found the memory away to the upload",
         "waiting for memory, before it was there",
         "waiting for memory, after it was there",
+        "waiting, first upload in this wait",
+        "first wait, before its memory was there",
+        "first wait, after its memory was there",
+        "waiting, already uploaded in this wait",
     ];
     let mut parts = Vec::new();
     for (k, name) in NAMES.iter().enumerate() {
@@ -207,7 +219,7 @@ mod tests {
         let counts = [0, 5, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         assert_eq!(under(&counts, 0.5), "<33 ms");
         assert_eq!(under(&counts, 0.9), "<100 ms");
-        assert_eq!(under(&counts, 0.99), ">32 s");
+        assert_eq!(under(&counts, 0.99), ">128 s");
         assert_eq!(under(&[0; 16], 0.5), "-");
     }
 }
