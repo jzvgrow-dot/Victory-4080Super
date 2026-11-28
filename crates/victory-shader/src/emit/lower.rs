@@ -4947,8 +4947,16 @@ impl<'a> Lower<'a> {
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        // +0 + acc: the sign of a zero addend comes out of the addition.
+        // DXIL fadd can give -0 for +0 + -0. Select the +0 bits explicitly
+        // for the legacy rule, while keeping the add's NaN behavior.
+        let acc_bits = self.as_int(acc);
+        let neg_zero = self.s.m.i32(0x8000_0000);
+        let acc_neg_zero = self.s.m.cmp(c, pred::EQ, acc_bits, neg_zero);
         let sum = self.s.m.bin(c, Bin::Add, zero, acc);
+        let sum_bits = self.as_int(sum);
+        let zero_bits = self.s.m.i32(0);
+        let sum_bits = self.s.m.select(c, acc_neg_zero, zero_bits, sum_bits);
+        let sum = self.as_float(sum_bits);
         self.s.m.select(c, z, sum, fused)
     }
 
@@ -7697,7 +7705,19 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.handle(site, &src, false, props)?;
+        // A buffer's size is asked through a handle of its own, marked
+        // non-uniform: AMD's RDNA4 compiler (`amdxc64.dll+0x861b9f`, driver
+        // 32.0.32029.2010) reads a null pointer compiling `getDimensions`
+        // through the uniform heap handle the buffer's loads use. A descriptor
+        // loaded per lane in a waterfall loop keeps its own handle, which is
+        // already non-uniform.
+        let h = if image.is_none() && !self.x.res.waterfall.loads.contains(&site) {
+            let index = self.heap_index(site, first, false)?;
+            let (index, bounded) = self.raw_twin(&src, index, false, props);
+            self.s.size_handle_at(self.cur, index, props, bounded)
+        } else {
+            self.handle(site, &src, false, props)?
+        };
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);

@@ -37,6 +37,24 @@ jobs:
         run: cargo clippy --workspace --all-targets --features diagnostics,mimalloc,host,fg-ffx --locked -- -D warnings
       - name: Clippy, diagnostics build (DLSS-G frame generation)
         run: cargo clippy --workspace --all-targets --no-default-features --features diagnostics,mimalloc,host,fg-dlssg --locked -- -D warnings
+      - name: Check the diagnostics profile (FFX frame generation)
+        run: cargo check --workspace --profile diag --features diagnostics,mimalloc,host,fg-ffx --locked
+      - name: Check the diagnostics profile (DLSS-G frame generation)
+        run: cargo check --workspace --profile diag --no-default-features --features diagnostics,mimalloc,host,fg-dlssg --locked
+      - name: Check Linux script syntax
+        shell: bash
+        run: |
+          bash -n linux/play.sh
+          bash -n linux/wineserver/build.sh
+      - name: Check PowerShell script syntax
+        shell: pwsh
+        run: |
+          foreach ($script in Get-ChildItem scripts -Filter *.ps1 -File) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              $script.FullName, [ref]$null, [ref]$errors)
+            if ($errors) { throw ($errors -join [Environment]::NewLine) }
+          }
 
   test-default:
     name: Default tests

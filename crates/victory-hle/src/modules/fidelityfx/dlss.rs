@@ -1338,13 +1338,6 @@ struct TeardownOps {
     release: Release,
     destroy_parameters: Option<DestroyParameters>,
     shutdown: Shutdown,
-    /// Whether the teardown runs `Shutdown1` at all. Deviation from
-    /// upstream `51220d9` (which retired the skip): this fork keeps the
-    /// `VICTORY_DLSS_SHUTDOWN` gate until the fixed path is verified on
-    /// both a start-failure and a clean exit; with it off, features and
-    /// parameters are still released and destroyed, and NGX's core is
-    /// left to the process exit as before.
-    call_shutdown1: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1445,46 +1438,25 @@ unsafe fn shut_down_with(
                 );
             }
         }
-        let teardown = if ops.call_shutdown1 {
-            tracing::info!("DLSS: calling NGX Shutdown1");
-            let mut remaining = 0u32;
-            // SAFETY: NGX was started on `ops.device`; `&mut remaining` is
-            // `Shutdown1`'s `unsigned int *OutRemaining` out parameter.
-            let result = unsafe { (ops.shutdown)(ops.device, &mut remaining) };
-            TeardownOutcome { result, remaining }
-        } else {
-            tracing::info!(
-                "DLSS: features released; NGX's core is left to the process exit \
-                 (VICTORY_DLSS_SHUTDOWN=1 calls Shutdown1)"
-            );
-            // `1` is `Success` (`result_name`); nothing was shut down, so
-            // there is no remaining count to report.
-            TeardownOutcome {
-                result: 1,
-                remaining: 0,
-            }
-        };
+        tracing::info!("DLSS: calling NGX Shutdown1");
+        let mut remaining = 0u32;
+        // SAFETY: NGX was started on `ops.device`; `&mut remaining` is
+        // `Shutdown1`'s `unsigned int *OutRemaining` out parameter.
+        let result = unsafe { (ops.shutdown)(ops.device, &mut remaining) };
         state.ngx_gone.store(true, Ordering::Release);
         state.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
         drop(parameters);
-        outcome = Some(teardown);
+        outcome = Some(TeardownOutcome { result, remaining });
     });
     outcome
-}
-
-/// Whether process exit also calls the NGX device shutdown.
-/// Set VICTORY_DLSS_SHUTDOWN=1 to request full SDK shutdown.
-fn calls_shutdown1() -> bool {
-    std::env::var("VICTORY_DLSS_SHUTDOWN").is_ok_and(|v| v == "1")
 }
 
 /// Shuts NGX down once nothing evaluates any more and the GPU has run what was
 /// submitted: pending features and live features (both active contexts and
 /// detached handles still retained by retired host lists) are released first,
 /// then the capability parameter object is destroyed, and finally `Shutdown1`
-/// runs — only when [`calls_shutdown1`], until the fixed path is verified on
-/// both a start-failure and a clean exit. Concurrent callers wait until
-/// teardown completes; later calls do nothing.
+/// runs. Concurrent callers wait until teardown completes; later calls do
+/// nothing.
 pub(super) fn shut_down() {
     let Some(ngx) = NGX.get() else { return };
     let state = TeardownState {
@@ -1496,13 +1468,11 @@ pub(super) fn shut_down() {
         pending: &PENDING,
         parameters: &ngx.parameters,
     };
-    let call_shutdown1 = calls_shutdown1();
     let ops = TeardownOps {
         device: ngx.device.as_raw(),
         release: ngx.release,
         destroy_parameters: ngx.destroy_parameters,
         shutdown: ngx.shutdown,
-        call_shutdown1,
     };
     // SAFETY: `ngx` holds the live host device and core exports; `finish_submitted`
     // waits for all submitted GPU work before features are released.
@@ -1511,13 +1481,11 @@ pub(super) fn shut_down() {
     }) else {
         return;
     };
-    if call_shutdown1 {
-        tracing::info!(
-            result = result_name(outcome.result),
-            remaining = outcome.remaining,
-            "DLSS: NGX shut down"
-        );
-    }
+    tracing::info!(
+        result = result_name(outcome.result),
+        remaining = outcome.remaining,
+        "DLSS: NGX shut down"
+    );
 }
 
 #[repr(C)]
@@ -2648,9 +2616,6 @@ mod tests {
                 release: mock_release,
                 destroy_parameters: Some(mock_destroy_parameters),
                 shutdown: mock_shutdown,
-                // The unit tests exercise the `Shutdown1` path; the
-                // production gate (`calls_shutdown1`) lives in `shut_down`.
-                call_shutdown1: true,
             }
         }
     }

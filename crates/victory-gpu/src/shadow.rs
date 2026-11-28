@@ -4441,18 +4441,7 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
-            // Renderer port 1 only: the range is still declared, so a CPU
-            // copy reading it waits on the flight that wrote it (the
-            // relay's written list, from the step below). Nothing is
-            // copied back: the card writes title memory itself, and
-            // `copy_back` / `copy_back_done` both return at once for
-            // placed shadows. In-place memory that is not ported is not
-            // declared: declaring it would wait every CPU copy that
-            // touches it.
-            if self.ported {
-                let len = len.min(self.left(address));
-                list.defer_gpu_write(self, address as usize, len as usize);
-            }
+            list.forget_placed_constants(address as usize, len.min(self.left(address)) as usize);
             return;
         }
         self.written.store(true, Ordering::Relaxed);
