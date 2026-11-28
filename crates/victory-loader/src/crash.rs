@@ -748,7 +748,100 @@ unsafe fn record_fault(info: *mut EXCEPTION_POINTERS) {
     let _ = writeln!(buf, "FAULT {} regions +50 ms:", seen + 1);
     fault_regions(buf, at, "+50ms");
     fault_write(buf);
+    // Brief 57 dump file: a minidump of the faulting process beside the
+    // crash log, so the next Family A/B occurrence can be opened in a
+    // debugger with the region state and indirectly referenced memory.
+    let dumped = unsafe { fault_dump(info, seen + 1) };
+    buf.len = 0;
+    let _ = writeln!(buf, "FAULT {} minidump written: {}", seen + 1, dumped);
+    fault_write(buf);
     FAULT_BUSY.store(false, Ordering::Release);
+}
+
+/// `MINIDUMP_EXCEPTION_INFORMATION` (dbghelp.h layout).
+#[repr(C)]
+struct MinidumpExceptionInformation {
+    thread_id: u32,
+    exception_pointers: *mut EXCEPTION_POINTERS,
+    client_pointers: i32,
+}
+
+type MiniDumpWriteDumpFn = unsafe extern "system" fn(
+    windows_sys::Win32::Foundation::HANDLE,
+    u32,
+    windows_sys::Win32::Foundation::HANDLE,
+    u32,
+    *const MinidumpExceptionInformation,
+    *const std::ffi::c_void,
+    *const std::ffi::c_void,
+) -> i32;
+
+/// Writes `<crash log>.fault-<n>.dmp` via a runtime-loaded
+/// `MiniDumpWriteDump` (the same LoadLibraryExA/GetProcAddress pattern
+/// as victory-gpu's timeline symbol loader - no link-time dbghelp
+/// dependency). Returns whether the dump was written.
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched;
+/// called with FAULT_BUSY held, so at most one dump is in flight.
+unsafe fn fault_dump(info: *mut EXCEPTION_POINTERS, n: u64) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+    };
+    let Some(log) = LOG.get() else {
+        return false;
+    };
+    let mut file = log.as_os_str().to_owned();
+    file.push(format!(".fault-{n}.dmp"));
+    let Ok(f) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(std::path::PathBuf::from(file))
+    else {
+        return false;
+    };
+    // SAFETY: loads the system dbghelp and resolves the one export used.
+    let (module, write_dump) = unsafe {
+        let module = LoadLibraryExA(
+            c"dbghelp.dll".as_ptr().cast(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if module.is_null() {
+            return false;
+        }
+        let Some(address) = GetProcAddress(module, c"MiniDumpWriteDump".as_ptr().cast()) else {
+            return false;
+        };
+        let write_dump: MiniDumpWriteDumpFn = std::mem::transmute(address);
+        (module, write_dump)
+    };
+    let _ = module;
+    let exception = MinidumpExceptionInformation {
+        // SAFETY: plain query of the faulting thread.
+        thread_id: unsafe { GetCurrentThreadId() },
+        exception_pointers: info,
+        client_pointers: 0,
+    };
+    // MiniDumpWithProcessThreadData | MiniDumpWithFullMemoryInfo |
+    // MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory.
+    const DUMP_TYPE: u32 = 0x0100 | 0x0800 | 0x1000 | 0x4000;
+    // SAFETY: the file handle outlives the call (f is alive below); the
+    // exception record points at the live dispatch frames.
+    let ok = unsafe {
+        write_dump(
+            GetCurrentProcess(),
+            windows_sys::Win32::System::Threading::GetCurrentProcessId(),
+            f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+            DUMP_TYPE,
+            &exception,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    ok != 0
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
