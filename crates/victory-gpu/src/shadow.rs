@@ -747,6 +747,19 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// bytes; the waits for the card the fetches added and their microseconds.
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// GPU writes declared on placed shadows (Brief 47): [0] calls, [1] bytes.
+/// In place the placed branch of `declare_writes` returns without deferring
+/// a write for CPU copies to wait on, so this sizes how often that happens.
+pub(crate) static PLACED_WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`PLACED_WRITES`], taken.
+pub(crate) fn placed_writes() -> [u64; 2] {
+    [
+        PLACED_WRITES[0].swap(0, Ordering::Relaxed),
+        PLACED_WRITES[1].swap(0, Ordering::Relaxed),
+    ]
+}
+
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
@@ -4441,7 +4454,10 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
-            list.forget_placed_constants(address as usize, len.min(self.left(address)) as usize);
+            let len = len.min(self.left(address));
+            PLACED_WRITES[0].fetch_add(1, Ordering::Relaxed);
+            PLACED_WRITES[1].fetch_add(len, Ordering::Relaxed);
+            list.forget_placed_constants(address as usize, len as usize);
             return;
         }
         self.written.store(true, Ordering::Relaxed);

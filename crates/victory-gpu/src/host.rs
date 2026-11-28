@@ -11326,6 +11326,15 @@ impl Meter {
             let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
             // Copies in the card's memory (`crate::shadow::cards`).
             let card = crate::shadow::card_stats();
+            // GPU writes declared on placed shadows since the last line
+            // (Brief 47: the placed branch defers no write to wait on).
+            let [placed_calls, placed_bytes] = crate::shadow::placed_writes();
+            if placed_calls > 0 {
+                tracing::info!(
+                    "placed shadow writes declared since the last line: {placed_calls} calls, {} MB",
+                    placed_bytes >> 20
+                );
+            }
             #[cfg(feature = "diagnostics")]
             let slow = crate::watch::slow_asks();
             // Over the same frames as the counts above.
