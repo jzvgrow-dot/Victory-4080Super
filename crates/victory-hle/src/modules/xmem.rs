@@ -325,9 +325,67 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// Live bytes handed out by [`XMemAllocDefault`] and not yet freed, and
+/// how many allocations a budget refused. On the console the title's
+/// memory is a fixed pool and allocations fail at its end; here they are
+/// host allocations and nothing failed, so a title that grows its caches
+/// against allocation pressure never felt any, and kept every texture it
+/// ever streamed until the process hit the machine's commit limit.
+/// `VICTORY_XMEM_BUDGET_MB` gives the pool an end again: past it,
+/// allocations fail as they do there. Unset: no budget, as before, but
+/// the live figure is still counted and logged.
+static XMEM_LIVE: AtomicU64 = AtomicU64::new(0);
+static XMEM_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whole reservations whose size the free side is not told (the 32-bit
+/// branch and the watched branch), by base address.
+static XMEM_RESERVED: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The budget in bytes, or `u64::MAX` for none (the default).
+fn xmem_budget() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("VICTORY_XMEM_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(u64::MAX, |mb| mb << 20)
+    })
+}
+
+/// Charges `bytes` to the title's pool; false (and the charge undone)
+/// when the budget would be passed.
+fn xmem_charge(bytes: u64) -> bool {
+    static ALLOCS: AtomicU64 = AtomicU64::new(0);
+    let n = ALLOCS.fetch_add(1, Ordering::Relaxed);
+    if n.is_multiple_of(1024) {
+        tracing::info!(live_mb = XMEM_LIVE.load(Ordering::Relaxed) >> 20, "the title's memory, live");
+    }
+    let before = XMEM_LIVE.fetch_add(bytes, Ordering::Relaxed);
+    if before.saturating_add(bytes) <= xmem_budget() {
+        return true;
+    }
+    XMEM_LIVE.fetch_sub(bytes, Ordering::Relaxed);
+    if XMEM_REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            live_mb = before >> 20,
+            budget_mb = xmem_budget() >> 20,
+            "the title's memory budget refuses an allocation (VICTORY_XMEM_BUDGET_MB)"
+        );
+    }
+    false
+}
+
+fn xmem_refund(bytes: u64) {
+    XMEM_LIVE.fetch_sub(bytes, Ordering::Relaxed);
+}
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
+        if !xmem_charge(size as u64) {
+            return std::ptr::null_mut();
+        }
         let at = XMemVirtualAlloc(
             std::ptr::null_mut(),
             size,
@@ -335,11 +393,17 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
         );
+        if at.is_null() {
+            xmem_refund(size as u64);
+            return at;
+        }
+        XMEM_RESERVED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(at as usize, size as u64);
         // The address may be one a freed allocation had: what the GPU side
         // tracked there (placed textures, views, guards) is not this memory.
-        if !at.is_null() {
-            victory_gpu::title_memory_remapped(at as usize, size);
-        }
+        victory_gpu::title_memory_remapped(at as usize, size);
         return at;
     }
     let Some(layout) = layout(size, attributes) else {
@@ -350,6 +414,9 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         && watch_xmem_alloc()
         && let Some(total) = size.checked_add(PAGE)
     {
+        if !xmem_charge(total as u64) {
+            return std::ptr::null_mut();
+        }
         // SAFETY: 64 KiB-aligned write-watched private allocation with a
         // leading 64 KiB page holding the `[usize::MAX, base]` header.
         let base = unsafe {
@@ -362,6 +429,10 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         }
         .cast::<u8>();
         if !base.is_null() {
+            XMEM_RESERVED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(base as usize, total as u64);
             victory_gpu::title_memory_allocated(base as usize, total);
             // SAFETY: `total >= PAGE + size`, `HEADER <= PAGE`.
             let user = unsafe {
@@ -380,14 +451,21 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             }
             return user.cast();
         }
+        // The watched allocation failed: the heap path below is charged
+        // for what it hands out instead.
+        xmem_refund(total as u64);
     }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
     // reservation below 2^40 if one does.
+    if !xmem_charge(layout.size() as u64) {
+        return std::ptr::null_mut();
+    }
     // SAFETY: the layout has a non-zero size.
     let block = unsafe { alloc(layout) };
     if block.is_null() {
+        xmem_refund(layout.size() as u64);
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
@@ -418,6 +496,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             // memory not ours.
             let _changing = victory_gpu::title_memory_remapping();
             victory_gpu::title_memory_freed(address as usize, 0);
+            if let Some(bytes) = XMEM_RESERVED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(address as usize))
+            {
+                xmem_refund(bytes);
+            }
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -426,9 +511,17 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         if size == usize::MAX {
             let _changing = victory_gpu::title_memory_remapping();
             victory_gpu::title_memory_freed(align, 0);
+            if let Some(bytes) = XMEM_RESERVED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&align)
+            {
+                xmem_refund(bytes);
+            }
             VirtualFree(align as *mut c_void, 0, MEM_RELEASE);
             return;
         }
+        xmem_refund(size as u64);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
