@@ -5537,7 +5537,10 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = take_chunk(at, title, held, whole);
+                // A page the copy already holds byte for byte: the run
+                // scan would find nothing and put nothing, so settle it
+                // with the one compare instead of the scan.
+                let runs = if !whole && *held == *title { Vec::new() } else { take_chunk(at, title, held, whole) };
                 if keeps() {
                     for &(a, len) in &runs {
                         self.changed(at - start + a, at - start + a + len);
