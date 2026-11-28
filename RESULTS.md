@@ -130,3 +130,74 @@ The work this sets, in order:
 
 Run 9's item 3 (the fill path's pin hold) is demoted by this log:
 the measured wait for title memory to hold still was 0.0 ms per frame.
+
+## Runs 11–13 — November 28, 2026
+
+Three measurement runs against run 10's diagnosis. Two candidate
+causes were eliminated by A/B, and the wait was then split into the
+part before a texture's bytes land and the part after.
+
+### Run 11 — the re-look cadence A/B
+
+Build 7, with waiting slots re-looked at least every 250 ms
+(VICTORY_TEXTURE_LOOK_MS=250). Memory arrival noticed collapsed:
+4,428 ms mean in run 10 to 820 ms. The wait itself did not move:
+Waited 22,529 ms mean, against run 10's 16,756 ms. Verdict: how
+often a waiting slot is re-looked is not the cause of the wait.
+The run crashed about 11 minutes in-game — the first crash since
+the merge. Minidump kept; diagnosis pending.
+
+### Runs 12a / 12b′ — the notice-route A/B
+
+Build 8 (the event-driven wake and the partly-shown priority class
+landed). Run 12a ran the default configuration, where arrivals are
+noticed through remapping: Waited 24,892 ms mean; first-viewed-in-part
+to shown whole improved to 30,017 ms mean, from run 10's 104,000 ms —
+the partly-shown class being served first, as designed. Run 12b′
+rerouted arrivals through the written path instead
+(VICTORY_STREAM_NOTICE=0, VICTORY_PAGE_WRITES=1): 105,112
+DirectStorage writes confirmed through that path, and Waited was
+24,897 ms. A delta of zero: how a waiting slot learns its memory
+arrived is not the cause either. Run 12b′ also crashed about
+11 minutes in-game; minidump kept.
+
+### Run 13 — the wait, split
+
+Build 9: the memory accounting moved to the dispatch layer, and the
+wait gained stamps dividing each waited sample into time before its
+bytes were there and time after. Default configuration, native
+3840×2160, frame generation off.
+
+| Measure (cumulative) | Samples | Mean at ~30 min | Mean at ~90 min |
+| --- | ---: | ---: | ---: |
+| Upload -> ready shown | 3,585,690 | 263 ms | 388 ms |
+| Upload -> new texture shown | 1,179,051 | 72 ms | — |
+| Written -> shown, **after waiting for memory** | 22,070 | **25,663 ms** | **21,251 ms** |
+| First viewed in part -> shown whole | 10,427 | 130,703 ms | 114,602 ms |
+| **Waited: before the bytes were there** | 507 → 1,623 | **44,093 ms** | **53,012 ms** |
+| **Waited: after the bytes were there** | 507 → 1,623 | **3,202 ms** | **5,420 ms** |
+
+About 91–93% of the stamped wait elapses before the texture's bytes
+land; after they land, showing takes seconds at most and usually
+milliseconds. The remaining suspect class is the landing path
+itself — the title's submission cadence and the DirectStorage
+delivery underneath it — and that is where the audit goes next.
+One instrument built for this question, the mapping write-lock
+wait, is stamped only when the delivery stream log is on; its first
+reading comes with the next run.
+
+The session ran **5 hours 34 minutes** in-game and was ended by
+choice, with no crash — the longest session recorded on this fork,
+and the two ~11-minute crashes of runs 11 and 12b′ did not recur on
+this build. The session was unattended (the owner asleep), so there
+are no overlay photographs and no frame-rate claim is made for it:
+the log's frame counter read ~120 fps in the menus and ~9–11 fps
+in-world in that state, against the 36–45 rendered fps photographed
+with the owner playing in runs 9 and 10. That difference is not yet
+explained.
+
+Still open from these runs: the flashing textures photographed in
+run 10 — a counter for GPU writes declared on placed shadows landed
+after run 13 (7a719f5d) and takes its first reading in the next run;
+and the memory budget, whose accounting now sits at the right layer
+but whose curve is still too sparse to set a cap from.
