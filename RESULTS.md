@@ -51,3 +51,82 @@ screen during the session. The session's final 33 seconds of diagnostic
 log (915 lines) are archived with the session notes; from run 10 onward
 every session is file-logged in full from launch. Claims here will be
 updated with run 10's complete log when it lands.
+
+## Run 10 — November 27, 2026
+
+The first session file-logged in full from launch (380,640 lines,
+archived with the session notes), and the first on the build carrying
+the title-memory accounting and the shader-correctness fixes
+(translator version 16).
+
+### Configuration
+
+- Hardware: as run 9.
+- Build: diag profile of commit 32a861c0, translator version 16.
+- Launch: `scripts/play.ps1 -Machine auto`, full shader preload first,
+  windowed, 3840x2160. Frame generation OFF; every number below is
+  genuinely rendered frames.
+- Session: 36 minutes, ended on the owner's instruction. No crash.
+
+### Readings (in-game F1 overlay, photographed)
+
+| Moment | Render FPS | 1% low |
+| --- | --- | --- |
+| Plateau, reading 1 | 40.9 | 30 |
+| Plateau, reading 2 | 38.4 | 31 |
+| Plateau, reading 3 | 40.1 | 29 |
+
+Peak rendered FPS observed during the session: **44** (owner-reported).
+The three plateau readings span ~2 minutes in one area: a sustained
+~40 rendered FPS at 3840x2160 with 1% lows at 29-31, where run 9's
+in-world reading was 38.1 with streaming moments collapsing the low
+to single digits. Final process state: ~24.6 GiB private.
+
+### What the full log shows: the texture-streaming diagnosis
+
+The build counts how long textures take to be shown as the title asks
+(`texlate`). Cumulative at session end:
+
+| Path | Count | Mean | Median |
+| --- | --- | --- | --- |
+| Written -> shown, memory there at first look | 4,321,615 | 230 ms | <100 ms |
+| Upload -> new texture shown | 1,469,704 | 71 ms | <66 ms |
+| Upload -> sharper level shown | 9,981 | 181 ms | <166 ms |
+| Written -> shown, **after waiting for memory** | 22,666 | **16,756 ms** | <8,000 ms |
+| **First viewed in part -> shown whole** | 14,195 | **104,000 ms** | <32,000 ms |
+| **Memory arrival noticed** (last look away -> upload) | 3,621 | **4,245 ms** | <4,000 ms |
+
+The fill machinery is fast: when a texture's memory is present, it is
+shown in ~200 ms; a new texture in 71 ms. The failures concentrate in
+the title's streamed textures — the class the camera is looking at.
+Those wait on scheduling, not throughput: a waited texture averages
+16.8 s to be shown; a texture first shown at partial resolution
+averages 104 s to reach full quality; and a waited texture's memory
+arrival is noticed 4.2 s late on average, because waiting slots are
+re-looked on a timer instead of being woken by the arrival the runtime
+already observes. The owner saw the visible end of this: scenery
+textures good, the protagonist's textures flat (photographed), with
+intermittent flashing.
+
+Nothing in the session is hardware-bound: texture refresh cost 7.7 to
+13.9 ms per frame across all threads on a 32-thread CPU, VRAM 9.0 of
+14.9 GiB, and 0.0 ms per frame waiting for title memory to hold still.
+
+The work this sets, in order:
+
+1. Texture-queue fairness — first looks served alongside retries.
+   (Landed on main after this run, as 31f19d23.)
+2. Event-driven wake for waiting slots, and a priority class for
+   partly-shown textures to reach full quality — the fix for the
+   16.8 s / 104 s / 4.2 s means above; their collapse toward the
+   ~200 ms ready class is the success measure.
+3. The title-memory budget (run 9's item 2, restated): the census
+   still grows unbounded — 30,578 MB of title textures had no host
+   copy at session end, from 3,615 MB early. The accounting landed
+   for it in this build watches the default allocator; the run shows
+   the title routes most allocations through its own allocator hook,
+   so the accounting moves to the dispatch layer next, and the budget
+   is set from that curve.
+
+Run 9's item 3 (the fill path's pin hold) is demoted by this log:
+the measured wait for title memory to hold still was 0.0 ms per frame.

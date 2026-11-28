@@ -8,6 +8,8 @@ It follows Vice-Tay's `main` up to `2776268` (Nov 27, 2026) and adds the optimiz
 
 **Run on real hardware — best measured session Nov 27, 2026.** Run 9 (build `886e7fa6`, full shader preload, frame generation off, 3840×2160 render-only): **36.2 rendered FPS** in the credits sequence, **38.1 rendered FPS** in-world over the night city (1% low 28), **peak 45** — above anything the tracked community forks have published (PortWatch's leaders sit at 20–22 rendered FPS). The session ran ~87 minutes and ended by the owner's choice, not a crash. Full readings, configuration and method: [RESULTS.md](RESULTS.md).
 
+**One day of work.** On the morning of Nov 27, 2026 this fork's first measurements were 3.5–3.9 FPS in the open world and a crash ~13 minutes in. By that night — a wholesale merge onto the newest community base, a day of landed fixes, and ten measured sessions — run 10 (build `32a861c0`, translator 16) held a **sustained ~40 rendered FPS plateau** at 3840×2160 (readings 40.9 / 38.4 / 40.1, 1% lows 29–31, peak 44), 36 minutes, ended by choice, with its complete session log archived and its texture-streaming diagnosis written up in [RESULTS.md](RESULTS.md).
+
 The open problem is streaming coherence, not frame rate: in streaming moments the world can be absent around the camera and the 1% low falls to single digits, and the title's memory grows unbounded (23.2 GiB private, 46.5 GiB commit at session end) toward the machine's commit ceiling. The queue now works streaming in that order: texture-queue fairness, a host-memory budget for the title set from a measured live curve, and shortening the texture fill path's title-memory pin hold.
 
 Test machine: Windows 11, Ryzen 9 9950X, RTX 4080 Super 16 GB, 32 GB DDR5.
