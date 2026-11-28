@@ -59,6 +59,11 @@ const COLUMNS: usize = 44;
 /// else blank), a note and the repository's link.
 const ROWS: usize = 12;
 
+/// The full height of the painted box; production pads and appends its
+/// way there, and the layout test pins the count to this.
+#[allow(dead_code)]
+const LINES: usize = 3 + ROWS + 1 + 3 + 1 + 1;
+
 /// The action that preloads shaders, and what is said of it while it is picked.
 const PRELOAD: usize = 2;
 const ABOUT_PRELOAD: [&str; 3] = [
