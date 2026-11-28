@@ -190,15 +190,27 @@ The session ran **5 hours 34 minutes** in-game and was ended by
 choice, with no crash — the longest session recorded on this fork,
 and the two ~11-minute crashes of runs 11 and 12b′ did not recur on
 this build. The session was unattended (the owner asleep), so there
-are no overlay photographs and no rendered-frame-rate claim is made
-for it. The log's present-rate counter (presented frames per
-second — the figure the window caption shows) read ~120 fps in the
-menus and settled at ~11 fps in-world, flat for the full five
-hours. That counter is not the panel's rendered rate: in run 10 it
-read ~28 fps at the moment the panel was photographing ~40 rendered
-fps, and ~11 fps by run 10's end. Presented and rendered rates
-diverge in this build; run 13's rendered rate was not captured, and
-the present-rate gap is itself now an open question.
+are no overlay photographs for it. The log's present-rate counter
+(presented frames per second — the figure the window caption
+shows) read ~120 fps in the menus and settled at ~11 fps in-world,
+flat for the full five hours. An earlier version of this section
+described that counter as diverging from the panel's rendered
+rate; that was a comparison error, corrected here. At the moments
+run 10's overlay was photographed, the two agreed (caption 38–39
+fps beside panel readings of 38.4–40.9), so the counter stands as
+the frame rate: run 13's rate fell to an ~11 fps plateau
+(90.9 ms/frame) and stayed there. The same fall closes attended
+run 10's present-rate series (31 → 11 fps across its last
+buckets) and was observed while the owner was at the machine, so
+it is not an idle artifact. What the attended runs establish
+stands above: runs 9 and 10 reached and held a ~40 rendered fps
+plateau at 3840x2160 with frame generation off — roughly double
+the best PortWatch-verified rival figure (20 fps without frame
+generation). The late-run fall to the 11 fps plateau is a real,
+measured defect; its cause is narrowed to two code-side
+candidates (per-frame texture work saturating once the texture
+card is full, and host memory pressure past a knee) and is under
+active investigation.
 
 Still open from these runs: the flashing textures photographed in
 run 10 — a counter for GPU writes declared on placed shadows landed
