@@ -58,7 +58,6 @@ const COLUMNS: usize = 44;
 /// the settings shown, a blank, what the line picked does (`ABOUT`,
 /// else blank), a note and the repository's link.
 const ROWS: usize = 12;
-const LINES: usize = 3 + ROWS + 1 + 3 + 1 + 1;
 
 /// The action that preloads shaders, and what is said of it while it is picked.
 const PRELOAD: usize = 2;
