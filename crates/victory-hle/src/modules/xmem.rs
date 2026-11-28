@@ -306,9 +306,28 @@ pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
     match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
+            // The hook path is where the title's memory actually flows
+            // (the default path below is charged where it hands memory
+            // out; a session's charges there numbered in the hundreds
+            // while the title took gigabytes through its hook). Charge
+            // here, at the dispatch, so the pool the budget speaks of is
+            // the one the title allocates from: a refusal returns null
+            // without calling the hook, as an allocation fails at the
+            // end of the console's fixed pool, and a hook that itself
+            // fails is refunded. The free side is told no size, so the
+            // size of each live hook allocation is kept by address.
+            if !xmem_charge(size as u64) {
+                return std::ptr::null_mut();
+            }
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
-            alloc(size, attributes)
+            let at = alloc(size, attributes);
+            if at.is_null() {
+                xmem_refund(size as u64);
+            } else {
+                xmem_hook_note(at as usize, size as u64);
+            }
+            at
         }
     }
 }
@@ -318,6 +337,9 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     match hooks()[1] {
         0 => XMemFreeDefault(address, attributes),
         hook => {
+            if let Some(bytes) = xmem_hook_forget(address as usize) {
+                xmem_refund(bytes);
+            }
             // SAFETY: the title's own routine of this type.
             let free: FreeRoutine = unsafe { std::mem::transmute(hook) };
             free(address, attributes)
@@ -325,17 +347,37 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
-/// Live bytes handed out by [`XMemAllocDefault`] and not yet freed, and
-/// how many allocations a budget refused. On the console the title's
-/// memory is a fixed pool and allocations fail at its end; here they are
-/// host allocations and nothing failed, so a title that grows its caches
+/// Live bytes handed out to the title and not yet freed, and how many
+/// allocations a budget refused. On the console the title's memory is a
+/// fixed pool and allocations fail at its end; here they are host
+/// allocations and nothing failed, so a title that grows its caches
 /// against allocation pressure never felt any, and kept every texture it
 /// ever streamed until the process hit the machine's commit limit.
 /// `VICTORY_XMEM_BUDGET_MB` gives the pool an end again: past it,
 /// allocations fail as they do there. Unset: no budget, as before, but
 /// the live figure is still counted and logged.
+///
+/// The count is taken where the title asks: at the [`XMemAlloc`]
+/// dispatch for hook allocations (the sizes kept in `XMEM_HOOK_SIZES`),
+/// inside [`XMemAllocDefault`] for its own, and in
+/// [`XMemAllocatePhysicalPages`] for page reservations (their share is
+/// `XMEM_PHYS_LIVE`). Each path charges exactly once.
 static XMEM_LIVE: AtomicU64 = AtomicU64::new(0);
 static XMEM_REFUSED: AtomicU64 = AtomicU64::new(0);
+static XMEM_PHYS_LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Sizes of live allocations the title's hook handed out, by address:
+/// [`XMemFree`] is told no size, so the dispatch keeps it.
+static XMEM_HOOK_SIZES: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn xmem_hook_note(at: usize, bytes: u64) {
+    XMEM_HOOK_SIZES.lock().unwrap_or_else(|e| e.into_inner()).insert(at, bytes);
+}
+
+fn xmem_hook_forget(at: usize) -> Option<u64> {
+    XMEM_HOOK_SIZES.lock().unwrap_or_else(|e| e.into_inner()).remove(&at)
+}
 
 /// Whole reservations whose size the free side is not told (the 32-bit
 /// branch and the watched branch), by base address.
@@ -359,7 +401,11 @@ fn xmem_charge(bytes: u64) -> bool {
     static ALLOCS: AtomicU64 = AtomicU64::new(0);
     let n = ALLOCS.fetch_add(1, Ordering::Relaxed);
     if n.is_multiple_of(1024) {
-        tracing::info!(live_mb = XMEM_LIVE.load(Ordering::Relaxed) >> 20, "the title's memory, live");
+        tracing::info!(
+            live_mb = XMEM_LIVE.load(Ordering::Relaxed) >> 20,
+            phys_mb = XMEM_PHYS_LIVE.load(Ordering::Relaxed) >> 20,
+            "the title's memory, live"
+        );
     }
     let before = XMEM_LIVE.fetch_add(bytes, Ordering::Relaxed);
     if before.saturating_add(bytes) <= xmem_budget() {
@@ -802,6 +848,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
+    // A reservation of the title's pool like any other (the title asks
+    // for 6.1 GiB at once, below): charged once, here, and refunded in
+    // [`XMemFreePhysicalPages`], which is told the page count too. A
+    // budget refusal fails the call as a section failure does.
+    if !xmem_charge(size as u64) {
+        // SAFETY: checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    }
+    XMEM_PHYS_LIVE.fetch_add(size as u64, Ordering::Relaxed);
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
@@ -823,6 +879,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+        XMEM_PHYS_LIVE.fetch_sub(size as u64, Ordering::Relaxed);
+        xmem_refund(size as u64);
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
@@ -877,6 +935,13 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    // Refund what the allocation charged, for the pages that were
+    // actually still the title's to free.
+    if !gone.is_empty() {
+        let bytes = (gone.len() * PAGE) as u64;
+        XMEM_PHYS_LIVE.fetch_sub(bytes, Ordering::Relaxed);
+        xmem_refund(bytes);
+    }
     drop(gone);
     1
 }
@@ -2188,6 +2253,21 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn hook_sizes_are_noted_and_forgotten_once() {
+        // Addresses no real allocation in this process will have: far
+        // into the canonical user range, page aligned, distinct.
+        let at = 0x0000_7f00_0000_0000usize;
+        xmem_hook_note(at, 4096);
+        xmem_hook_note(at + 0x1_0000, 8192);
+        assert_eq!(xmem_hook_forget(at), Some(4096));
+        // A second free of the same address finds nothing to refund.
+        assert_eq!(xmem_hook_forget(at), None);
+        assert_eq!(xmem_hook_forget(at + 0x1_0000), Some(8192));
+        // An address never noted is not a refund either.
+        assert_eq!(xmem_hook_forget(at + 0x2_0000), None);
     }
 
     #[test]
