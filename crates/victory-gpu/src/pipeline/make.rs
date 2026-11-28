@@ -37,6 +37,9 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// A wait for this pipeline already timed out with it still unmade:
+    /// later frames do not spend their wait budget on it again.
+    waited_out: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -156,6 +159,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            waited_out: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -398,10 +402,28 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Whether a non-screen pipeline that already timed out once is waited
+/// for again in later frames: the draw that needs it proceeds as it does
+/// when a wait times out today, and the worker goes on making it. On by
+/// default; `VICTORY_PIPELINE_WAIT_ONCE=0` waits in every frame as before.
+fn wait_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
+    if !screen && wait_once() && p.waited_out.load(Ordering::Relaxed) {
+        return;
+    }
     let budget = if screen { screen_budget() } else { wait_budget() };
+    wait_with_budget(p, frame, screen, budget);
+}
+
+/// [`wait`] with its budget in hand; the split lets a test drive a short
+/// budget directly.
+fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
     if budget.is_zero() {
         return;
     }
@@ -453,6 +475,12 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+    // The wait ran and the pipeline is still not there: later frames do
+    // not spend on it again. A pipeline that finished being made, even
+    // one that failed (`Some(None)`), never sets this.
+    if !screen && p.made.get().is_none() {
+        p.waited_out.store(true, Ordering::Relaxed);
+    }
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -679,6 +707,20 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_non_screen_pipeline_does_not_repeat_frame_waits() {
+        let p = Pending::new(Vec::new(), None);
+        assert!(!p.screen);
+        // The first wait spends its (short) budget and times out with the
+        // pipeline still unmade.
+        wait_with_budget(&p, 1000, false, Duration::from_millis(10));
+        assert!(p.waited_out.load(Ordering::Relaxed));
+        // The next frame's wait returns at once, spending nothing.
+        let started = Instant::now();
+        wait(&p, 1001);
+        assert!(started.elapsed() < Duration::from_millis(50), "second wait took {:?}", started.elapsed());
+    }
 
     #[test]
     fn configured_pool_limits_slow_precompilation() {
