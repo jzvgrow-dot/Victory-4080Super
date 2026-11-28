@@ -1389,10 +1389,10 @@ fn queue(this: QueueRef, mut command: Command) {
     };
     // Brief 52 B2: stamp admission (after the queue-full wait above),
     // stream log only.
-    if stream_log::on() {
-        if let Command::Read(read) = &mut command {
-            read.note.admitted = Some(std::time::Instant::now());
-        }
+    if stream_log::on()
+        && let Command::Read(read) = &mut command
+    {
+        read.note.admitted = Some(std::time::Instant::now());
     }
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
