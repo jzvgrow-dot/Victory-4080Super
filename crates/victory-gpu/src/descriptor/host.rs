@@ -1400,6 +1400,23 @@ impl TextureQueue {
         self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
     }
 
+    /// Slot `index` is waiting for its memory (looked at, none of it
+    /// mapped, never uploaded) and bytes of that memory were written:
+    /// the write is the memory arriving, so the slot is looked at again
+    /// from frame `due` instead of when its backoff next lets it look.
+    /// Nothing else of the wait changes: it stays the same write, with
+    /// its looks, so what the wait cost stays counted as waiting. A
+    /// slot held back for lack of room on the card is not woken: its
+    /// hold is the card's, not the memory's.
+    fn wake(&mut self, index: u32, due: u64) {
+        if self.held.contains_key(&index) {
+            return;
+        }
+        if let Some(w) = self.slots.get_mut(&index) {
+            w.due = w.due.min(due);
+        }
+    }
+
     /// Bytes of slot `index`'s memory that were mapped at its last upload
     /// (0: not uploaded, or all of it was).
     fn mapped(&self, index: u32) -> u64 {
@@ -2496,10 +2513,12 @@ impl HostHeap {
     /// bit 2) it is due again [`PAGE_WRITE_AFTER`] frames on, as memory
     /// mapped under it would make it ([`HostHeap::texture_slots_remapped`]);
     /// its host copy exists, so the upload needs no room on the card. A
-    /// slot still waiting for its first upload is left as it is: that
-    /// upload takes the bytes that are there by then. Slots tables read
-    /// are left to their draws. Counted either way; returns how many slots
-    /// it made due.
+    /// slot still waiting for its first upload is woken: the write is
+    /// its memory arriving, so it looks again [`PAGE_WRITE_AFTER`]
+    /// frames on rather than when its backoff expires; the upload it
+    /// then makes takes the bytes that are there by then, as it would
+    /// have anyway. Slots tables read are left to their draws. Counted
+    /// either way; returns how many slots it made due.
     fn texture_slots_page_written(&self, frame: u64) -> usize {
         let due = crate::watch::page_writes() & 2 != 0;
         // A concurrent bake must see these writes in the incoming queue
@@ -2558,8 +2577,21 @@ impl HostHeap {
         let held = slots.len();
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         // Uploaded before: out of the queue, or in it after an upload (in
-        // part, or whole and being looked at again).
-        slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
+        // part, or whole and being looked at again). Still waiting for a
+        // first upload: the write is its memory arriving, so its wait
+        // ends here ([`TextureQueue::wake`]) instead of when its backoff
+        // next lets it look; the upload it then makes takes the bytes
+        // that are there by then, as it would have anyway.
+        let mut waiting: Vec<u32> = Vec::new();
+        slots.retain(|slot| match textures.slots.get(slot) {
+            None => true,
+            Some(w) if w.mapped > 0 || w.checked.2 != 0 => true,
+            Some(w) if w.looks > 0 => {
+                waiting.push(*slot);
+                false
+            }
+            Some(_) => false,
+        });
         PAGE_WRITES[2].fetch_add(held as u64, Relaxed);
         PAGE_WRITES[3].fetch_add(slots.len() as u64, Relaxed);
         if !due {
@@ -2568,7 +2600,10 @@ impl HostHeap {
         for &slot in &slots {
             textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
         }
-        [held, slots.len(), slots.len()]
+        for &slot in &waiting {
+            textures.wake(slot, frame + PAGE_WRITE_AFTER);
+        }
+        [held, slots.len(), slots.len() + waiting.len()]
     }
 
     /// Whether host slot `index` is made from the very record the title
@@ -6497,6 +6532,31 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    #[test]
+    fn a_write_under_a_waiting_slot_ends_its_wait() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 0, false);
+        let write = q.due(1, 10)[0].1;
+        // Looked at twice, its memory away both times: the backoff has
+        // pushed its next look to frame 4.
+        q.later(7, write, 1, 256);
+        q.later(7, write, 2, 256);
+        assert!(q.due(3, 10).is_empty());
+        // A write under it is its memory arriving: it is due at once,
+        // still the same write, and still counted as having waited.
+        q.wake(7, 3);
+        assert_eq!(q.due(3, 10), [(7, write)]);
+        assert!(q.since(7).unwrap().1);
+        // A wake never pushes a slot's due out.
+        q.wake(7, 99);
+        assert_eq!(q.due(3, 10), [(7, write)]);
+        // A slot held back for lack of room on the card is not woken.
+        q.hold(7, write, 50);
+        q.wake(7, 4);
+        assert!(q.due(49, 10).is_empty());
+        assert_eq!(q.due(50, 10), [(7, write)]);
     }
 
     #[test]
