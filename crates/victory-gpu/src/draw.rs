@@ -3216,10 +3216,22 @@ impl State {
                 }
                 sync.publish.push((index, handle, key));
             }
-            if let Some((since, waited, away)) = host.texture_slot_since(index) {
-                use crate::texlate::{Kind, note};
+            if let Some((since, waited, away, noticed_at, landed_at)) = host.texture_slot_since(index) {
+                use crate::texlate::{Kind, note, note_ms};
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
+                if waited {
+                    // Brief 46: split Waited at the moment its memory was
+                    // there (a landing if one covered it, else the last
+                    // notice that made it due); unstamped waits note neither.
+                    let ready_at = if landed_at != 0 { landed_at } else { noticed_at };
+                    if ready_at > since {
+                        note_ms(Kind::WaitedBytes, ready_at - since);
+                        note(Kind::WaitedUs, ready_at);
+                    }
+                    let (start, span) = host.texture_slot_span(index).unwrap_or((0, 0));
+                    crate::texlate::tline(Kind::Waited, start, span, since, noticed_at, landed_at);
+                }
             }
             if shows_other && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
                 host.texture_slot_flip(list, index, handle, key);

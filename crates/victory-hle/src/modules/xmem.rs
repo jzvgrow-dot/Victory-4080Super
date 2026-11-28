@@ -1175,6 +1175,8 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
         return;
     }
     for (at, bytes) in shown_at(pages, offset, len) {
+        // The bytes are there now (Brief 46 landing stamp, either branch).
+        victory_gpu::texture_bytes_landed(at, bytes);
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
         } else {
@@ -1428,7 +1430,14 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
+    // S6: `waited` so far is the PHYSICAL lock wait only; add the MAPPING
+    // write lock's acquisition wait too, so the streaming log's M lines
+    // read total lock wait against the call's whole time.
+    let remap_from = std::time::Instant::now();
     let _changing = victory_gpu::title_memory_remapping();
+    if let Some(costed) = &mut costed {
+        costed.waited += remap_from.elapsed().as_nanos() as u64;
+    }
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
@@ -1603,7 +1612,14 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
+        // S6, as in `XMemMapPhysicalPages`: add the MAPPING write lock's
+        // acquisition wait to this group's `waited` (PHYSICAL wait already
+        // stamped above), so M lines read total lock wait vs syscall time.
+        let remap_from = std::time::Instant::now();
         let _changing = victory_gpu::title_memory_remapping();
+        if let Some(costed) = &mut costed {
+            costed.waited += remap_from.elapsed().as_nanos() as u64;
+        }
         ok &= change(&mut physical, ops);
     }
     ok

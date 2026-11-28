@@ -854,6 +854,9 @@ impl Spans {
 struct HeapTextureChanges {
     written: Vec<(u64, u64)>,
     remapped: Vec<(u64, u64)>,
+    /// Ranges a DirectStorage landing covered, for the texlate split
+    /// (Brief 46): stamps only, they make nothing due.
+    landed: Vec<(u64, u64)>,
 }
 
 /// A command list can bind a different view heap for its next draw. Each
@@ -902,6 +905,23 @@ pub(crate) fn page_written(at: usize, len: usize) {
     let compacted: usize = heaps.values_mut().map(|heap| remember_texture_change(&mut heap.written, start, end)).sum();
     if compacted != 0 {
         PAGE_WRITES[1].fetch_add(compacted as u64, Relaxed);
+    }
+}
+
+/// Bytes landed in title memory `[at, at + len)` by a completed
+/// DirectStorage write (or its raw-read equivalent): kept per heap like
+/// [`page_written`]'s ranges, but stamps only — the next texture pass
+/// reads them to set `landed_at` on the slots that were waiting for
+/// those bytes (Brief 46 texlate split). Locks one mutex, calls nothing.
+pub(crate) fn landed(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (start, end) = (at as u64, at.saturating_add(len) as u64);
+    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+        return;
+    }
+    let mut heaps = HEAP_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    for heap in heaps.values_mut() {
+        remember_texture_change(&mut heap.landed, start, end);
     }
 }
 
@@ -1064,6 +1084,13 @@ struct Waiting {
     waited: bool,
     /// When a look last found its memory away (or no more of it): 0 none.
     away: u64,
+    /// When a notice of any kind last made this slot due while it waited
+    /// (Brief 46): 0 none.
+    noticed_at: u64,
+    /// When a DirectStorage landing covered this slot's bytes while it
+    /// waited (Brief 46): 0 none. `landed_at`, else `noticed_at`, is the
+    /// split point between WaitedBytes and WaitedUs.
+    landed_at: u64,
 }
 
 /// The queue of title slots whose texture view waits to be brought up to
@@ -1184,22 +1211,33 @@ impl TextureQueue {
             return;
         }
         let write = self.next_revision();
-        let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+        let (since, waited, away, noticed_at, landed_at) = self.kept(index);
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away, noticed_at, landed_at });
     }
 
     /// What a slot written again keeps of its wait.
-    fn kept(&self, index: u32) -> (u64, bool, u64) {
+    fn kept(&self, index: u32) -> (u64, bool, u64, u64, u64) {
         self.slots.get(&index).map_or_else(
-            || (crate::host::now_ms(), false, 0),
-            |w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away),
+            || (crate::host::now_ms(), false, 0, 0, 0),
+            |w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away, w.noticed_at, w.landed_at),
         )
     }
 
-    /// When slot `index` began to wait, whether it waited for its memory, and
-    /// when a look last found that away.
-    fn since(&self, index: u32) -> Option<(u64, bool, u64)> {
-        self.slots.get(&index).map(|w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away))
+    /// When slot `index` began to wait, whether it waited for its memory,
+    /// when a look last found that away, and the Brief 46 split stamps
+    /// (last notice, last landing).
+    fn since(&self, index: u32) -> Option<(u64, bool, u64, u64, u64)> {
+        self.slots.get(&index).map(|w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away, w.noticed_at, w.landed_at))
+    }
+
+    /// A landing covered bytes of slot `index` while it waited: stamp it
+    /// (Brief 46). Slots that never waited keep no stamp.
+    fn stamp_landed(&mut self, index: u32) {
+        if let Some(w) = self.slots.get_mut(&index)
+            && (w.waited || w.looks > 0 || w.mapped > 0)
+        {
+            w.landed_at = crate::host::now_ms();
+        }
     }
 
     fn remove(&mut self, index: u32) {
@@ -1419,8 +1457,11 @@ impl TextureQueue {
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
         let write = self.next_revision();
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+        let (since, waited, away, noticed_at, landed_at) = self.kept(index);
+        // A notice that makes a waiting slot due is its memory being
+        // there (Brief 46 split point), unless a landing already stamped it.
+        let noticed_at = if waited { crate::host::now_ms() } else { noticed_at };
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away, noticed_at, landed_at });
     }
 
     /// Slot `index` is waiting for its memory (looked at, none of it
@@ -1437,6 +1478,9 @@ impl TextureQueue {
         }
         if let Some(w) = self.slots.get_mut(&index) {
             w.due = w.due.min(due);
+            if w.waited || w.looks > 0 || w.mapped > 0 {
+                w.noticed_at = crate::host::now_ms();
+            }
         }
     }
 
@@ -2413,8 +2457,17 @@ impl HostHeap {
     /// was brought up to date: due again from frame `again` (uploaded with
     /// that many bytes of its memory there, not all), or not until the
     /// slot is written again.
-    pub(crate) fn texture_slot_since(&self, index: u32) -> Option<(u64, bool, u64)> {
+    pub(crate) fn texture_slot_since(&self, index: u32) -> Option<(u64, bool, u64, u64, u64)> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).since(index)
+    }
+
+    /// The placed texture slot `index` shows: its start and span bytes,
+    /// for the stream log's T lines (Brief 46, Deliverable 2).
+    pub(crate) fn texture_slot_span(&self, index: u32) -> Option<(u64, u64)> {
+        let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+        let start = *placed.by_slot.get(&index)?;
+        let end = placed.by_start.get(&start)?.0;
+        Some((start, end.saturating_sub(start)))
     }
 
     /// The texture view of title slot `index` (as handed out with `write`)
@@ -2480,9 +2533,39 @@ impl HostHeap {
     /// texture streamed into the place of another of the same description
     /// is uploaded although no descriptor says so. Slots tables read are
     /// left to their draws. Returns how many slots it made due.
+    /// Takes the DirectStorage landing ranges kept since the last call
+    /// ([`landed`]) and stamps `landed_at` on the waiting slots whose
+    /// placed texture holds bytes of them (Brief 46). Stamps only: no
+    /// slot is made due and no due time changes. Returns how many slots
+    /// it stamped.
+    fn texture_slots_landed(&self) -> usize {
+        let ranges = HEAP_CHANGES.lock().unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.id).map(|heap| std::mem::take(&mut heap.landed)).unwrap_or_default();
+        if ranges.is_empty() {
+            return 0;
+        }
+        let mut slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stamped = 0;
+        for &slot in &slots {
+            let before = textures.slots.get(&slot).map(|w| w.landed_at);
+            textures.stamp_landed(slot);
+            if textures.slots.get(&slot).map(|w| w.landed_at) != before {
+                stamped += 1;
+            }
+        }
+        stamped
+    }
+
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
+        self.texture_slots_landed();
         let mut ranges = HEAP_CHANGES.lock().unwrap_or_else(|e| e.into_inner())
             .get_mut(&self.id).map(|heap| std::mem::take(&mut heap.remapped)).unwrap_or_default();
         if ranges.is_empty() {

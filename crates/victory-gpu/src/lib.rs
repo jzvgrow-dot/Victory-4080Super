@@ -196,3 +196,11 @@ pub use watch::{
     title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
     title_memory_written, writing as kernel_will_write,
 };
+
+/// Bytes `[at, at + len)` have landed in title memory by a completed
+/// DirectStorage write (Brief 46 texlate split): stamps only, makes
+/// nothing due. See `descriptor::host::landed`.
+#[cfg(windows)]
+pub fn texture_bytes_landed(at: usize, len: usize) {
+    descriptor::host::landed(at, len);
+}

@@ -28,11 +28,17 @@ pub(crate) enum Kind {
     /// The last look that found a slot's memory away to its upload: how
     /// late its memory's arrival was noticed, at most.
     Noticed = 5,
+    /// The part of a waited slot's wait before its memory was there (a
+    /// landing or any other notice made it due): the title's time.
+    WaitedBytes = 6,
+    /// The part of a waited slot's wait after its memory was there, to
+    /// its upload: our time. Per sample, WaitedBytes + WaitedUs = Waited.
+    WaitedUs = 7,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 8;
 /// Upper bounds of the buckets, in ms (the last is open).
-const BOUNDS: [u64; 14] = [16, 33, 66, 100, 166, 250, 500, 1000, 2000, 4000, 8000, 16000, 32000, u64::MAX];
+const BOUNDS: [u64; 16] = [16, 33, 66, 100, 166, 250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000, u64::MAX];
 
 static COUNTS: [[AtomicU64; BOUNDS.len()]; KINDS] =
     [const { [const { AtomicU64::new(0) }; BOUNDS.len()] }; KINDS];
@@ -44,9 +50,69 @@ pub(crate) fn note(kind: Kind, since: u64) {
         return;
     }
     let ms = crate::host::now_ms().saturating_sub(since);
+    note_ms(kind, ms);
+}
+
+/// One of `kind` that took `ms` milliseconds.
+pub(crate) fn note_ms(kind: Kind, ms: u64) {
     let bucket = BOUNDS.iter().position(|&b| ms < b).unwrap_or(BOUNDS.len() - 1);
     COUNTS[kind as usize][bucket].fetch_add(1, Relaxed);
     SUMS[kind as usize].fetch_add(ms, Relaxed);
+}
+
+/// Whether the stream log is on (`VICTORY_DSTORAGE_LOG` set): the same
+/// switch the HLE stream log uses, read here because victory-gpu cannot
+/// call the HLE log (the dependency runs the other way).
+fn stream_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_LOG").is_some())
+}
+
+type TLog = std::sync::Mutex<std::io::BufWriter<std::fs::File>>;
+
+fn tlog() -> Option<&'static TLog> {
+    static LOG: std::sync::OnceLock<Option<TLog>> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_DSTORAGE_LOG")?;
+        // Append only: the HLE stream log creates/truncates the file; T
+        // lines join the same file so R and T lines share one clock.
+        let file = std::fs::OpenOptions::new().append(true).open(path).ok()?;
+        Some(std::sync::Mutex::new(std::io::BufWriter::with_capacity(1 << 16, file)))
+    })
+    .as_ref()
+}
+
+/// Milliseconds since the Unix epoch (the stream log's clock).
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_millis() as u64)
+}
+
+/// A T line for one Waited or Full sample (Brief 46, Deliverable 2):
+/// `T`, kind (`W`/`F`), placed-texture start (hex), span bytes, then
+/// since / noticed_at / landed_at / shown on the stream log's common
+/// clock (Unix ms; texlate stamps are `host::now_ms`, converted with the
+/// offset measured at write time; 0 stays 0 = unstamped). Zero cost when
+/// the stream log is off. For Full, span/noticed/landed are 0: the partly
+/// map carries only the start and since.
+pub(crate) fn tline(kind: Kind, start: u64, span: u64, since: u64, noticed_at: u64, landed_at: u64) {
+    if !stream_on() {
+        return;
+    }
+    let Some(log) = tlog() else { return };
+    use std::io::Write;
+    let shown = unix_ms();
+    let offset = shown.saturating_sub(crate::host::now_ms());
+    let conv = |t: u64| if t == 0 { 0 } else { t.saturating_add(offset) };
+    let name = match kind {
+        Kind::Waited => "W",
+        Kind::Full => "F",
+        _ => return,
+    };
+    let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = writeln!(log, "T\t{name}\t{start:x}\t{span}\t{}\t{}\t{}\t{shown}", conv(since), conv(noticed_at), conv(landed_at));
+    let _ = log.flush();
 }
 
 /// Textures viewed from a level other than 0 so far: since when, and from
@@ -60,6 +126,7 @@ pub(crate) fn viewed(texture: usize, first: u32) {
     if first == 0 {
         if let Some(since) = partly.remove(&texture) {
             note(Kind::Full, since);
+            tline(Kind::Full, texture as u64, 0, since, 0, 0);
         }
     } else if partly.len() < 1 << 20 {
         partly.entry(texture).or_insert_with(crate::host::now_ms);
@@ -72,6 +139,7 @@ pub(crate) fn whole(texture: usize) {
     let since = PARTLY.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|p| p.remove(&texture));
     if let Some(since) = since {
         note(Kind::Full, since);
+        tline(Kind::Full, texture as u64, 0, since, 0, 0);
     }
 }
 
@@ -112,6 +180,8 @@ pub(crate) fn line() -> String {
         "upload to a new texture shown",
         "first viewed in part to shown whole",
         "last look that found the memory away to the upload",
+        "waiting for memory, before it was there",
+        "waiting for memory, after it was there",
     ];
     let mut parts = Vec::new();
     for (k, name) in NAMES.iter().enumerate() {
@@ -134,10 +204,10 @@ mod tests {
 
     #[test]
     fn shares_by_bucket() {
-        let counts = [0, 5, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let counts = [0, 5, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         assert_eq!(under(&counts, 0.5), "<33 ms");
         assert_eq!(under(&counts, 0.9), "<100 ms");
         assert_eq!(under(&counts, 0.99), ">32 s");
-        assert_eq!(under(&[0; 14], 0.5), "-");
+        assert_eq!(under(&[0; 16], 0.5), "-");
     }
 }

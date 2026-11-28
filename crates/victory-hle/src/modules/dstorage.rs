@@ -770,8 +770,26 @@ pub(crate) mod stream_log {
         let now = now();
         let ago = |t: Option<std::time::Instant>| now - t.map_or(0, |t| t.elapsed().as_millis() as u64);
         let r = &job.request;
+        // Destination identity (Brief 46, Deliverable 2): the join key to
+        // the texture side's T lines is the title address. `A` + address
+        // for a plain destination; `P` + first page number + page offset
+        // and the first title address showing those bytes now for a page
+        // destination. Computed only here, after the `on()` early return
+        // above, so it costs nothing when the stream log is off.
+        let (kind, first, shown) = if r.options & PAGE_DESTINATION != 0 {
+            let offset = (r.page_offset & 0xFFFF) as usize;
+            let len = r.destination_size as usize;
+            let pages = read_list(r.destination as *const usize, offset, len);
+            let first_page = pages.first().copied().unwrap_or(0);
+            let shown = super::super::xmem::shown_at(&pages, offset, len)
+                .first()
+                .map_or(0, |(at, _)| *at);
+            ("P", first_page, shown)
+        } else {
+            ("A", r.destination as usize, 0)
+        };
         line(format_args!(
-            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}",
+            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}\t{kind}\t{:x}\t{:x}",
             job.lane,
             job.seq,
             r.source as usize,
@@ -782,7 +800,9 @@ pub(crate) mod stream_log {
             ago(job.note.enqueued),
             ago(job.note.submitted),
             ago(Some(started)),
-            result.err().unwrap_or(0)
+            result.err().unwrap_or(0),
+            first,
+            shown
         ));
     }
 }
@@ -1629,6 +1649,7 @@ fn into_destination(
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
+        victory_gpu::texture_bytes_landed(request.destination as usize, len);
         if super::xmem::stream_notice() {
             victory_gpu::kernel_will_write(request.destination as usize, len);
         } else {
