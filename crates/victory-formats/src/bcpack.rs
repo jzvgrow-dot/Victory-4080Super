@@ -3726,25 +3726,4 @@ mod tests {
             assert!(ok, "entry {k}: {:?}", ix.ix);
         }
     }
-
-#[test]
-    fn the_shipped_tables_parse() {
-        assert!(Tables::builtin().is_ok());
-    }
-
-#[test]
-    fn bc7_dictionary_indices_line_up() {
-        let t = Tables::builtin().unwrap();
-        // Entry 0 keeps its leading index (no repeated widths before it).
-        let (ep0, ix0) = &t.bc7[0];
-        assert_eq!(ep0.ctrl, 0);
-        assert_eq!(ix0.bits, [4, 0]);
-        assert_eq!(ix0.ix[0], [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(ix0.ix[1], [0; 16]);
-        for (k, (_, ix)) in t.bc7.iter().enumerate() {
-            let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
-            assert!(ok, "entry {k}: {:?}", ix.ix);
-        }
-    }
 }
