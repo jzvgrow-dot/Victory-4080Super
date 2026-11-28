@@ -468,8 +468,23 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     let lines = Mutex::new(Vec::<String>::new());
     let mut scan = FileScan::new(MAX_FILE, false);
+    let mut files_read = 0usize;
+    let mut last_report = started;
     for root in &paths {
         for (path, data) in scan.read_entries(root, crate::shader::scan::precompile_entries(root, &cache)) {
+            files_read += 1;
+            // The files that sort first can hold no shaders at all: a dump
+            // reads tens of gigabytes before the first translation, minutes
+            // of disk work with nothing to show. Say the scan is alive, so
+            // the wait is not mistaken for a hang (it was, twice, and the
+            // launch was killed mid-scan both times).
+            if last_report.elapsed() >= std::time::Duration::from_secs(10) {
+                println!(
+                    "scanning for shaders: {files_read} files read, {:.0} s",
+                    started.elapsed().as_secs_f64()
+                );
+                last_report = std::time::Instant::now();
+            }
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
