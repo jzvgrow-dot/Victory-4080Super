@@ -1354,7 +1354,7 @@ fn half_submits() -> bool {
 /// Adds a command to the queue; blocks while the queue is full. A queue
 /// that is full of commands nobody submitted submits itself, since nothing
 /// else could make room.
-fn queue(this: QueueRef, command: Command) {
+fn queue(this: QueueRef, mut command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
