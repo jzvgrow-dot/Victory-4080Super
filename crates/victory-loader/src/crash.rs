@@ -623,7 +623,8 @@ unsafe fn record_fault(info: *mut EXCEPTION_POINTERS) {
         ("in-page", record.ExceptionAddress as usize)
     };
     // SAFETY: FAULT_BUSY is held, so this is the only writer.
-    let buf = unsafe { &mut *(&raw mut FAULT_BUF) };
+    let buf_ptr = &raw mut FAULT_BUF;
+    let buf = unsafe { &mut *buf_ptr };
     buf.len = 0;
     let _ = writeln!(
         buf,
