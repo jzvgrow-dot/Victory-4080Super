@@ -104,6 +104,7 @@ fn unix_ms() -> u64 {
 /// offset measured at write time; 0 stays 0 = unstamped). Zero cost when
 /// the stream log is off. For Full, span/noticed/landed are 0: the partly
 /// map carries only the start and since.
+#[allow(clippy::too_many_arguments)] // the line's own fields, in stream-log order
 pub(crate) fn tline(kind: Kind, start: u64, span: u64, since: u64, noticed_at: u64, landed_at: u64, ups: u16, first_up: u64, whole: bool) {
     if !stream_on() {
         return;
