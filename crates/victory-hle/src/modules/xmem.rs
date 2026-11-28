@@ -119,6 +119,9 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         protect = PAGE_NOACCESS;
     }
+    // Brief 57 ledger: the title's original kind, page bits intact, is
+    // what the ring records (U-C8) - capture it before the strip below.
+    let original_kind = kind;
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
@@ -190,6 +193,18 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    victory_loader::ledger::record(
+        if original_kind & MEM_COMMIT != 0 {
+            victory_loader::ledger::op::COMMIT
+        } else {
+            victory_loader::ledger::op::RESERVE
+        },
+        at as usize as u64,
+        size as u64,
+        original_kind as u64,
+        flags,
+        at as usize as u64,
+    );
     at
 }
 
@@ -878,6 +893,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     };
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
+        victory_loader::ledger::record(
+            victory_loader::ledger::op::PHYS_ALLOC,
+            0,
+            size as u64,
+            0,
+            flags,
+            0,
+        );
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
         XMEM_PHYS_LIVE.fetch_sub(size as u64, Ordering::Relaxed);
         xmem_refund(size as u64);
@@ -916,6 +939,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    victory_loader::ledger::record(
+        victory_loader::ledger::op::PHYS_ALLOC,
+        first as u64,
+        size as u64,
+        0,
+        flags,
+        1,
+    );
     1
 }
 
@@ -943,6 +974,14 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         xmem_refund(bytes);
     }
     drop(gone);
+    victory_loader::ledger::record(
+        victory_loader::ledger::op::PHYS_FREE,
+        numbers.first().copied().unwrap_or(0) as u64,
+        (n * PAGE) as u64,
+        0,
+        0,
+        1,
+    );
     1
 }
 
@@ -1448,6 +1487,14 @@ pub extern "system" fn XMemMapPhysicalPages(
     }
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
+        victory_loader::ledger::record(
+            victory_loader::ledger::op::UNMAP,
+            base as u64,
+            (n * PAGE) as u64,
+            0,
+            0,
+            base as u64,
+        );
         return address;
     };
     let slices: Vec<Option<Slice>> = {
@@ -1475,6 +1522,14 @@ pub extern "system" fn XMemMapPhysicalPages(
         }
         i += run;
     }
+    victory_loader::ledger::record(
+        victory_loader::ledger::op::MAP,
+        base as u64,
+        (n * PAGE) as u64,
+        0,
+        0,
+        base as u64,
+    );
     address
 }
 
@@ -1496,7 +1551,16 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
             .collect();
         if wanted.iter().all(|w| w.0 % PAGE == 0) {
-            return scatter(&wanted).into();
+            let ok = scatter(&wanted);
+            victory_loader::ledger::record(
+                victory_loader::ledger::op::MAP,
+                wanted.first().map(|w| w.0 as u64).unwrap_or(0),
+                (n * PAGE) as u64,
+                0,
+                0,
+                ok as u64,
+            );
+            return ok.into();
         }
     }
     for i in 0..n {
@@ -2113,6 +2177,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         shown_mut().forget(at, size, &slice);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
+            victory_loader::ledger::note_view_cut(at as u64, size as u64);
             victory_gpu::title_memory_splitting(at, size);
         }
         victory_gpu::title_memory_unmapping(at, size);
@@ -2244,7 +2309,16 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    victory_loader::ledger::record(
+        victory_loader::ledger::op::FREE,
+        address as usize as u64,
+        size as u64,
+        kind as u64,
+        0,
+        freed as u64,
+    );
+    freed
 }
 
 pub(crate) fn module() -> HleModule {

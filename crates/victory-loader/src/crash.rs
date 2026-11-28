@@ -25,7 +25,10 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadStackLimits};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetCurrentThreadStackLimits,
+    GetThreadDescription, Sleep,
+};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -49,6 +52,7 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
+    open_fault_log(&file);
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -467,6 +471,285 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+
+/// Brief 57 / Spec C1 fault recorder: on an access violation (or an
+/// in-page error) that reaches this crate's vectored handler it is by
+/// construction unclaimed - the GPU guard handler sits at the head of
+/// the chain and returns EXCEPTION_CONTINUE_EXECUTION for the faults it
+/// claims, which stops dispatch before this handler runs. The recorder
+/// writes the fault, the region states, and the XMem ledger history of
+/// the faulting 2 MiB block to a pre-opened file, re-queries the regions
+/// 50 ms later (the Family B signature), and returns
+/// EXCEPTION_CONTINUE_SEARCH so Breakpad and the reports above are
+/// unchanged. No lock-taking in the handler: the format buffer is a
+/// static guarded by a spin flag and the file handle is opened at
+/// install time. Module-name resolution does allocate a `String`, the
+/// same as the existing `report` path in this file; the ledger walk,
+/// region queries and the write itself do not allocate.
+static FAULT_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FAULT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAULT_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAULT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Unclaimed faults recorded in full per run; the rest are only counted.
+const FAULT_LIMIT: u64 = 64;
+const EXCEPTION_IN_PAGE_ERROR: i32 = 0xC000_0006_u32 as i32;
+
+fn open_fault_log(crash_log: &std::path::Path) {
+    use std::os::windows::io::IntoRawHandle;
+    let mut file = crash_log.as_os_str().to_owned();
+    file.push(".faults");
+    if let Ok(f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::path::PathBuf::from(file))
+    {
+        FAULT_HANDLE.store(
+            f.into_raw_handle() as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+struct FaultBuf {
+    bytes: [u8; 65536],
+    len: usize,
+}
+
+impl std::fmt::Write for FaultBuf {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let take = text.len().min(self.bytes.len() - self.len);
+        self.bytes[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
+static mut FAULT_BUF: FaultBuf = FaultBuf {
+    bytes: [0; 65536],
+    len: 0,
+};
+
+/// `module+offset` for `address` into a stack buffer, without allocating.
+fn locate_into(address: usize, out: &mut [u16; 260]) -> Option<(usize, usize)> {
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: looks up the module containing `address`; no reference taken.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 {
+        return None;
+    }
+    // SAFETY: `module` is a loaded module; the buffer length is passed.
+    let len = unsafe { GetModuleFileNameW(module, out.as_mut_ptr(), out.len() as u32) };
+    Some((module as usize, len as usize))
+}
+
+fn fault_write(buf: &FaultBuf) {
+    use std::sync::atomic::Ordering;
+    let handle = FAULT_HANDLE.load(Ordering::Relaxed) as windows_sys::Win32::Foundation::HANDLE;
+    if handle.is_null() {
+        return;
+    }
+    let mut written = 0u32;
+    // SAFETY: the handle was opened at install time and is never closed;
+    // the buffer outlives the call (the spin flag is held by the caller).
+    unsafe {
+        windows_sys::Win32::Storage::FileSystem::WriteFile(
+            handle,
+            buf.bytes[..buf.len].as_ptr().cast(),
+            buf.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+fn fault_regions(buf: &mut FaultBuf, at: usize, tag: &str) {
+    use std::fmt::Write as _;
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    for target in [at, at & !0xffff, at & !0x1f_ffff, at.wrapping_sub(0x1000)] {
+        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid; the query
+        // reads the address space's bookkeeping, not `target` itself.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(target as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 {
+            let _ = writeln!(buf, "  {tag} {target:#x}: unmapped");
+        } else {
+            let _ = writeln!(
+                buf,
+                "  {tag} {target:#x}: base {:#x} size {:#x} state {:#x} protect {:#x} type {:#x}",
+                info.BaseAddress as usize, info.RegionSize, info.State, info.Protect, info.Type
+            );
+        }
+    }
+}
+
+/// Records one unclaimed fault. Called from `handler` only.
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched.
+unsafe fn record_fault(info: *mut EXCEPTION_POINTERS) {
+    use std::fmt::Write as _;
+    use std::sync::atomic::Ordering;
+    let seen = FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+    if seen >= FAULT_LIMIT {
+        FAULT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if FAULT_BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+    let code = record.ExceptionCode;
+    let p = record.ExceptionInformation;
+    let (kind, at) = if code == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2 {
+        (
+            match p[0] {
+                0 => "read",
+                1 => "write",
+                _ => "execute",
+            },
+            p[1],
+        )
+    } else {
+        ("in-page", record.ExceptionAddress as usize)
+    };
+    // SAFETY: FAULT_BUSY is held, so this is the only writer.
+    let buf = unsafe { &mut *(&raw mut FAULT_BUF) };
+    buf.len = 0;
+    let _ = writeln!(
+        buf,
+        "FAULT {} code {:#010x} {kind} {at:#x} thread {}",
+        seen + 1,
+        code as u32,
+        // SAFETY: plain query of the faulting thread.
+        unsafe { GetCurrentThreadId() }
+    );
+    // The faulting thread's name, where the system has one.
+    let mut name: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: the current thread's pseudo-handle; the returned string is
+    // freed with LocalFree below and only read before that.
+    if unsafe { GetThreadDescription(GetCurrentThread(), &mut name) } >= 0 && !name.is_null() {
+        let mut text = [0u8; 128];
+        let mut n = 0;
+        // SAFETY: `name` is a NUL-terminated wide string from the system.
+        unsafe {
+            let mut cur = name;
+            while *cur != 0 && n < text.len() {
+                text[n] = (*cur & 0xff) as u8;
+                n += 1;
+                cur = cur.add(1);
+            }
+            windows_sys::Win32::Foundation::LocalFree(name.cast());
+        }
+        if let Ok(text) = std::str::from_utf8(&text[..n]) {
+            let _ = writeln!(buf, "  thread name: {text}");
+        }
+    }
+    let mut path = [0u16; 260];
+    match locate_into(context.Rip as usize, &mut path) {
+        Some((base, len)) => {
+            let name: String = path[..len]
+                .iter()
+                .map(|&c| (c & 0xff) as u8 as char)
+                .collect();
+            let name = name.rsplit('\').next().unwrap_or(&name).to_owned();
+            let _ = writeln!(buf, "  rip {name}+{:#x}", context.Rip as usize - base);
+        }
+        None => {
+            let _ = writeln!(buf, "  rip {:#x}", context.Rip);
+        }
+    }
+    let _ = writeln!(
+        buf,
+        "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
+        context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi,
+        context.Rsp, context.Rbp
+    );
+    let _ = writeln!(
+        buf,
+        "  r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}",
+        context.R8, context.R9, context.R10, context.R11, context.R12, context.R13,
+        context.R14, context.R15
+    );
+    // Sixteen qwords at RSP, each resolved where it names a module.
+    let mut qwords = [0u8; 128];
+    if read_memory(context.Rsp, &mut qwords) {
+        for i in 0..16 {
+            let value = u64::from_le_bytes(qwords[i * 8..i * 8 + 8].try_into().unwrap());
+            let mut path = [0u16; 260];
+            match locate_into(value as usize, &mut path) {
+                Some((base, len)) => {
+                    let name: String = path[..len]
+                        .iter()
+                        .map(|&c| (c & 0xff) as u8 as char)
+                        .collect();
+                    let name = name.rsplit('\').next().unwrap_or(&name).to_owned();
+                    let _ = writeln!(buf, "  rsp+{:#x} {name}+{:#x}", i * 8, value as usize - base);
+                }
+                None => {
+                    let _ = writeln!(buf, "  rsp+{:#x} {value:#x}", i * 8);
+                }
+            }
+        }
+    }
+    fault_regions(buf, at, "at fault");
+    // Ledger history: the last entries touching the faulting 2 MiB
+    // block, then the last few of any kind.
+    let block = (at as u64) >> 21;
+    let total = crate::ledger::total();
+    let mut shown = 0u32;
+    let mut seq = total;
+    while seq > 0 && shown < 256 {
+        seq -= 1;
+        let Some(entry) = crate::ledger::read(seq) else {
+            break;
+        };
+        if entry.address >> 21 == block || entry.address == 0 && block == 0 {
+            let _ = writeln!(
+                buf,
+                "  ledger #{seq} op {} t {}us tid {} at {:#x} size {:#x} kind {:#x} flags {:#x} result {:#x}",
+                entry.op, entry.time_us, entry.thread, entry.address, entry.size,
+                entry.kind, entry.flags, entry.result
+            );
+            shown += 1;
+        }
+    }
+    let mut seq = total;
+    let mut shown = 0u32;
+    while seq > 0 && shown < 64 {
+        seq -= 1;
+        let Some(entry) = crate::ledger::read(seq) else {
+            break;
+        };
+        let _ = writeln!(
+            buf,
+            "  recent #{seq} op {} t {}us tid {} at {:#x} size {:#x} kind {:#x} flags {:#x} result {:#x}",
+            entry.op, entry.time_us, entry.thread, entry.address, entry.size, entry.kind,
+            entry.flags, entry.result
+        );
+        shown += 1;
+    }
+    let _ = writeln!(buf, "  views_cut {}", crate::ledger::views_cut());
+    fault_write(buf);
+    // Family B check: the same regions 50 ms later, in a second write.
+    // SAFETY: Sleep is a plain wait on the faulting thread.
+    unsafe { Sleep(50) };
+    buf.len = 0;
+    let _ = writeln!(buf, "FAULT {} regions +50 ms:", seen + 1);
+    fault_regions(buf, at, "+50ms");
+    fault_write(buf);
+    FAULT_BUSY.store(false, Ordering::Release);
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
@@ -480,6 +763,14 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // Brief 57: an AV or in-page error reaching this handler is
+    // unclaimed (see `record_fault`); record it before the usual report.
+    // SAFETY: the system passes valid exception pointers.
+    let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
+    if code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR {
+        // SAFETY: as above.
+        unsafe { record_fault(info) };
     }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
