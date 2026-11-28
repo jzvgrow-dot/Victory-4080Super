@@ -2127,7 +2127,7 @@ struct DynamicBits {
 impl DynamicBits {
     fn new(len: usize) -> Self {
         let mut words = vec![0u64; len.div_ceil(64)];
-        if len % 64 != 0 {
+        if !len.is_multiple_of(64) {
             *words.last_mut().unwrap() = !0 << (len % 64);
         }
         Self { words, len }
@@ -2159,7 +2159,7 @@ impl DynamicBits {
         for w in start / 64..=(end - 1) / 64 {
             let lo = start.max(w * 64);
             let hi = end.min(w * 64 + 64);
-            let mask = (!0u64 << (lo % 64)) & if hi % 64 == 0 { !0u64 } else { (1u64 << (hi % 64)) - 1 };
+            let mask = (!0u64 << (lo % 64)) & if hi.is_multiple_of(64) { !0u64 } else { (1u64 << (hi % 64)) - 1 };
             let mut rest = (!self.words[w] & mask) >> (lo % 64);
             let mut at = lo;
             while rest != 0 {
@@ -2198,7 +2198,7 @@ impl DynamicBits {
         for w in first / 64..=(end - 1) / 64 {
             let lo = first.max(w * 64);
             let hi = end.min(w * 64 + 64);
-            let mask = (!0u64 << (lo % 64)) & if hi % 64 == 0 { !0u64 } else { (1u64 << (hi % 64)) - 1 };
+            let mask = (!0u64 << (lo % 64)) & if hi.is_multiple_of(64) { !0u64 } else { (1u64 << (hi % 64)) - 1 };
             self.words[w] |= mask;
         }
     }
@@ -2213,7 +2213,7 @@ impl DynamicBits {
         for w in first / 64..=(end - 1) / 64 {
             let lo = first.max(w * 64);
             let hi = end.min(w * 64 + 64);
-            let mask = (!0u64 << (lo % 64)) & if hi % 64 == 0 { !0u64 } else { (1u64 << (hi % 64)) - 1 };
+            let mask = (!0u64 << (lo % 64)) & if hi.is_multiple_of(64) { !0u64 } else { (1u64 << (hi % 64)) - 1 };
             given += (self.words[w] & mask).count_ones();
             self.words[w] &= !mask;
         }
