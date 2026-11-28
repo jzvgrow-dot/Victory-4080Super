@@ -661,7 +661,7 @@ unsafe fn record_fault(info: *mut EXCEPTION_POINTERS) {
                 .iter()
                 .map(|&c| (c & 0xff) as u8 as char)
                 .collect();
-            let name = name.rsplit('\').next().unwrap_or(&name).to_owned();
+            let name = name.rsplit('\\').next().unwrap_or(&name).to_owned();
             let _ = writeln!(buf, "  rip {name}+{:#x}", context.Rip as usize - base);
         }
         None => {
@@ -692,7 +692,7 @@ unsafe fn record_fault(info: *mut EXCEPTION_POINTERS) {
                         .iter()
                         .map(|&c| (c & 0xff) as u8 as char)
                         .collect();
-                    let name = name.rsplit('\').next().unwrap_or(&name).to_owned();
+                    let name = name.rsplit('\\').next().unwrap_or(&name).to_owned();
                     let _ = writeln!(buf, "  rsp+{:#x} {name}+{:#x}", i * 8, value as usize - base);
                 }
                 None => {
