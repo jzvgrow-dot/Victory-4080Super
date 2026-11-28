@@ -158,7 +158,7 @@ fn l3_domains() -> Vec<Vec<u32>> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            by_processor.push((set.LogicalProcessorIndex, set.Id));
+            by_processor.push((set.LogicalProcessorIndex.into(), set.Id));
         }
         at += info.Size as usize;
     }
