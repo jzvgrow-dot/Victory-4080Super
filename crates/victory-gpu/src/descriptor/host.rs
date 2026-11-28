@@ -1206,18 +1206,20 @@ impl TextureQueue {
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
-    /// the order to serve them:
-    /// - first the ones looked at before (their memory was not mapped, or
-    ///   only part of it): the look is a query, and memory that has
-    ///   arrived since is what the title streamed in last;
-    /// - then the others, the newest write first and the oldest next, in
-    ///   turns: slot order served the low slots of a backlog of
-    ///   25,000-40,000 while the textures of the shot on screen waited
-    ///   (run 52: 98% of the drawn pixels had no colour texture in the
-    ///   first 3D frames).
+    /// the order to serve them: the ones looked at before (their memory
+    /// was not mapped, or only part of it) and the first looks take
+    /// turns, a retry then a first look, so a retry backlog cannot spend
+    /// a whole pass while new textures wait. Within the retries the
+    /// newest write goes first; the first looks alternate the newest
+    /// write and the oldest, in turns: slot order served the low slots
+    /// of a backlog of 25,000-40,000 while the textures of the shot on
+    /// screen waited (run 52: 98% of the drawn pixels had no colour
+    /// texture in the first 3D frames). Which class takes the first
+    /// turn rotates with the frame, and so does the end of the first
+    /// looks the turns start from.
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.snapshot(frame, max != 0).0, max)
+        Self::in_order(self.snapshot(frame, max != 0).0, frame, max)
     }
 
     /// Collect the slots for [`TextureQueue::in_order`] and the frame counters
@@ -1245,7 +1247,10 @@ impl TextureQueue {
     }
 
     /// Select a batch in service order after releasing the queue lock.
-    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+    /// The order for a batch of `max` is the head of the order for an
+    /// unbounded batch at the same frame, so a pass cut short by time or
+    /// bytes serves the same slots a full pass would have served first.
+    fn in_order([mut again, mut fresh]: Due, frame: u64, max: usize) -> Vec<(u32, u64)> {
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u32, u64), b: &(u32, u64)| b.1.cmp(&a.1);
         if again.len() > max {
@@ -1253,15 +1258,12 @@ impl TextureQueue {
             again.truncate(max);
         }
         again.sort_unstable_by(newest_first);
-        let take = fresh.len().min(max - again.len());
-        if take == 0 {
-            return again;
-        }
         // When a normal pass cannot serve the whole backlog, keep only the
-        // newest and oldest writes it will actually return.
-        if take < fresh.len() {
-            let newest = take.div_ceil(2);
-            let oldest = fresh.len() - take / 2;
+        // newest and oldest writes it will actually return: a batch of
+        // `max` holds at most `max` first looks, alternating ends.
+        if fresh.len() > max {
+            let newest = max.div_ceil(2);
+            let oldest = fresh.len() - max / 2;
             fresh.select_nth_unstable_by(newest, newest_first);
             if oldest < fresh.len() {
                 fresh[newest..].select_nth_unstable_by(oldest - newest, newest_first);
@@ -1269,15 +1271,27 @@ impl TextureQueue {
             fresh.drain(newest..oldest);
         }
         fresh.sort_unstable_by(newest_first);
-        again.reserve(take);
+        let count = max.min(again.len() + fresh.len());
+        let mut again = again.into_iter();
         let mut fresh = fresh.into_iter();
-        while let Some(newest) = fresh.next() {
-            again.push(newest);
-            if let Some(oldest) = fresh.next_back() {
-                again.push(oldest);
+        // Take turns: a retry, then a first look. A pass cut to one slot
+        // still reaches both classes over two frames. The first turn
+        // rotates with the frame, as does the end of the first looks a
+        // turn takes from.
+        let mut retry = frame & 1 == 0;
+        let mut from_newest = frame & 2 == 0;
+        let mut order = Vec::with_capacity(count);
+        while order.len() < count {
+            if again.len() > 0 && (retry || fresh.len() == 0) {
+                order.push(again.next().expect("counted"));
+            } else {
+                let next = if from_newest { fresh.next() } else { fresh.next_back() };
+                order.push(next.expect("counted"));
+                from_newest = !from_newest;
             }
+            retry = !retry;
         }
-        again
+        order
     }
 
     /// The entry of `index` if it is still the write the pass was handed.
@@ -2310,7 +2324,7 @@ impl HostHeap {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             textures.snapshot(frame, max != 0)
         };
-        (TextureQueue::in_order(due, max), census)
+        (TextureQueue::in_order(due, frame, max), census)
     }
 
     /// A new pass invalidates earlier coverage before gathering the due slots.
@@ -6497,6 +6511,29 @@ mod tests {
     }
 
     #[test]
+    fn texture_queue_keeps_first_looks_in_a_retry_backlog() {
+        let mut q = TextureQueue::default();
+        for index in 0..10 {
+            q.written(index, 0, 0, false);
+        }
+        for (index, write) in q.due(0, 10) {
+            q.later(index, write, 0, 4);
+        }
+        for index in 10..20 {
+            q.written(index, 1, 1, false);
+        }
+        let slots = |frame, max| q.due(frame, max).into_iter().map(|d| d.0).collect::<Vec<_>>();
+        assert_eq!(slots(1, 4), [19, 9, 10, 8]);
+        assert_eq!(slots(2, 4), [9, 10, 8, 19]);
+        // If time or bytes run out after one item, both classes get a
+        // first turn; old and newly written first-look slots do as well.
+        assert_eq!(slots(3, 1), [10]);
+        assert_eq!(slots(4, 1), [9]);
+        assert_eq!(slots(5, 1), [19]);
+        assert!(slots(5, 0).is_empty());
+    }
+
+    #[test]
     fn texture_snapshot_counts_include_deferred_slots_and_do_not_depend_on_the_batch() {
         let mut q = TextureQueue::default();
         q.written(1, 2, 0, false);
@@ -6509,7 +6546,7 @@ mod tests {
 
         let (due, counts) = q.snapshot(10, true);
         assert_eq!(counts, [4, 2, 1, 1, 8]);
-        assert_eq!(TextureQueue::in_order(due, 1), [(2, retry)]);
+        assert_eq!(TextureQueue::in_order(due, 10, 1), [(2, retry)]);
         let (empty, counts_only) = q.snapshot(10, false);
         assert!(empty.iter().all(Vec::is_empty));
         assert_eq!(counts_only, counts);
