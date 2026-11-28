@@ -190,11 +190,15 @@ The session ran **5 hours 34 minutes** in-game and was ended by
 choice, with no crash — the longest session recorded on this fork,
 and the two ~11-minute crashes of runs 11 and 12b′ did not recur on
 this build. The session was unattended (the owner asleep), so there
-are no overlay photographs and no frame-rate claim is made for it:
-the log's frame counter read ~120 fps in the menus and ~9–11 fps
-in-world in that state, against the 36–45 rendered fps photographed
-with the owner playing in runs 9 and 10. That difference is not yet
-explained.
+are no overlay photographs and no rendered-frame-rate claim is made
+for it. The log's present-rate counter (presented frames per
+second — the figure the window caption shows) read ~120 fps in the
+menus and settled at ~11 fps in-world, flat for the full five
+hours. That counter is not the panel's rendered rate: in run 10 it
+read ~28 fps at the moment the panel was photographing ~40 rendered
+fps, and ~11 fps by run 10's end. Presented and rendered rates
+diverge in this build; run 13's rendered rate was not captured, and
+the present-rate gap is itself now an open question.
 
 Still open from these runs: the flashing textures photographed in
 run 10 — a counter for GPU writes declared on placed shadows landed
