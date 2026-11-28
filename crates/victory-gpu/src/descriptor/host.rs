@@ -1260,15 +1260,23 @@ impl TextureQueue {
         again.sort_unstable_by(newest_first);
         // When a normal pass cannot serve the whole backlog, keep only the
         // newest and oldest writes it will actually return: a batch of
-        // `max` holds at most `max` first looks, alternating ends.
+        // `max` holds at most `max` first looks, alternating ends. The
+        // turns start from the end the frame names, so that end supplies
+        // the extra one when `max` is odd; keeping the split fixed the
+        // other way handed a cut-short batch a slot the full order would
+        // not have served first.
         if fresh.len() > max {
-            let newest = max.div_ceil(2);
-            let oldest = fresh.len() - max / 2;
+            let (newest, oldest) = if frame & 2 == 0 {
+                (max.div_ceil(2), max / 2)
+            } else {
+                (max / 2, max.div_ceil(2))
+            };
+            let split = fresh.len() - oldest;
             fresh.select_nth_unstable_by(newest, newest_first);
-            if oldest < fresh.len() {
-                fresh[newest..].select_nth_unstable_by(oldest - newest, newest_first);
+            if split < fresh.len() {
+                fresh[newest..].select_nth_unstable_by(split - newest, newest_first);
             }
-            fresh.drain(newest..oldest);
+            fresh.drain(newest..split);
         }
         fresh.sort_unstable_by(newest_first);
         let count = max.min(again.len() + fresh.len());
