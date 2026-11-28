@@ -1140,9 +1140,10 @@ impl Queued {
     }
 }
 
-/// Slots due of a [`TextureQueue`], of those looked at before and of the
-/// others: the slot and its write's number.
-type Due = [Vec<(u32, u64)>; 2];
+/// Slots due of a [`TextureQueue`], in service classes: the ones
+/// partly shown (only part of their memory was mapped), those looked
+/// at before, and the others: the slot and its write's number.
+type Due = [Vec<(u32, u64)>; 3];
 
 impl TextureQueue {
     fn next_revision(&mut self) -> u64 {
@@ -1206,10 +1207,11 @@ impl TextureQueue {
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
-    /// the order to serve them: the ones looked at before (their memory
-    /// was not mapped, or only part of it) and the first looks take
-    /// turns, a retry then a first look, so a retry backlog cannot spend
-    /// a whole pass while new textures wait. Within the retries the
+    /// the order to serve them: the ones partly shown go first (the
+    /// player is looking at them at the wrong quality), then the ones
+    /// looked at before (their memory was not mapped) and the first
+    /// looks take turns, a retry then a first look, so a retry backlog
+    /// cannot spend a whole pass while new textures wait. Within the retries the
     /// newest write goes first; the first looks alternate the newest
     /// write and the oldest, in turns: slot order served the low slots
     /// of a backlog of 25,000-40,000 while the textures of the shot on
@@ -1239,7 +1241,14 @@ impl TextureQueue {
                 counts[1] += 1;
                 counts[4] = counts[4].max(frame.saturating_sub(w.written));
                 if collect_slots {
-                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((index, w.write));
+                    let class = if w.mapped > 0 {
+                        0
+                    } else if w.looks == 0 {
+                        2
+                    } else {
+                        1
+                    };
+                    due[class].push((index, w.write));
                 }
             }
         }
@@ -1250,36 +1259,51 @@ impl TextureQueue {
     /// The order for a batch of `max` is the head of the order for an
     /// unbounded batch at the same frame, so a pass cut short by time or
     /// bytes serves the same slots a full pass would have served first.
-    fn in_order([mut again, mut fresh]: Due, frame: u64, max: usize) -> Vec<(u32, u64)> {
+    fn in_order([mut partly, mut again, mut fresh]: Due, frame: u64, max: usize) -> Vec<(u32, u64)> {
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u32, u64), b: &(u32, u64)| b.1.cmp(&a.1);
-        if again.len() > max {
-            again.select_nth_unstable_by(max, newest_first);
-            again.truncate(max);
+        // Partly-shown slots are served first, newest first; keeping
+        // only the first `max` of them stays prefix-safe because they
+        // are front-served in that order.
+        if partly.len() > max {
+            partly.select_nth_unstable_by(max, newest_first);
+            partly.truncate(max);
+        }
+        partly.sort_unstable_by(newest_first);
+        let rest = max - partly.len();
+        if again.len() > rest {
+            again.select_nth_unstable_by(rest, newest_first);
+            again.truncate(rest);
         }
         again.sort_unstable_by(newest_first);
         // When a normal pass cannot serve the whole backlog, keep only the
         // newest and oldest writes it will actually return: a batch of
-        // `max` holds at most `max` first looks, alternating ends. The
+        // `rest` holds at most `rest` first looks, alternating ends. The
         // turns start from the end the frame names, so that end supplies
         // the extra one when `max` is odd; keeping the split fixed the
         // other way handed a cut-short batch a slot the full order would
         // not have served first.
-        if fresh.len() > max {
-            let (newest, oldest) = if frame & 2 == 0 {
-                (max.div_ceil(2), max / 2)
+        if fresh.len() > rest {
+            if rest == 0 {
+                fresh.clear();
             } else {
-                (max / 2, max.div_ceil(2))
-            };
-            let split = fresh.len() - oldest;
-            fresh.select_nth_unstable_by(newest, newest_first);
-            if split < fresh.len() {
-                fresh[newest..].select_nth_unstable_by(split - newest, newest_first);
+                let (newest, oldest) = if frame & 2 == 0 {
+                    (rest.div_ceil(2), rest / 2)
+                } else {
+                    (rest / 2, rest.div_ceil(2))
+                };
+                let split = fresh.len() - oldest;
+                fresh.select_nth_unstable_by(newest, newest_first);
+                if split < fresh.len() {
+                    fresh[newest..].select_nth_unstable_by(split - newest, newest_first);
+                }
+                fresh.drain(newest..split);
             }
-            fresh.drain(newest..split);
         }
         fresh.sort_unstable_by(newest_first);
-        let count = max.min(again.len() + fresh.len());
+        let count = max.min(partly.len() + again.len() + fresh.len());
+        let mut order = Vec::with_capacity(count);
+        order.extend(partly);
         let mut again = again.into_iter();
         let mut fresh = fresh.into_iter();
         // Take turns: a retry, then a first look. A pass cut to one slot
@@ -1288,7 +1312,6 @@ impl TextureQueue {
         // turn takes from.
         let mut retry = frame & 1 == 0;
         let mut from_newest = frame & 2 == 0;
-        let mut order = Vec::with_capacity(count);
         while order.len() < count {
             if again.len() > 0 && (retry || fresh.len() == 0) {
                 order.push(again.next().expect("counted"));
@@ -6599,6 +6622,31 @@ mod tests {
         assert_eq!(slots(4, 1), [9]);
         assert_eq!(slots(5, 1), [19]);
         assert!(slots(5, 0).is_empty());
+    }
+
+    #[test]
+    fn partly_shown_slots_are_served_before_retries_and_first_looks() {
+        let mut q = TextureQueue::default();
+        for index in 0..6 {
+            q.written(index, 0, 0, false);
+        }
+        // Slot 0 becomes a retry, slots 1 and 2 become partly shown.
+        let due = q.due(0, 6);
+        for &(index, write) in &due {
+            match index {
+                0 => q.later(index, write, 0, 4),
+                1 | 2 => q.partly(index, write, 1, 4096),
+                _ => {}
+            }
+        }
+        // Partly slots first, newest write first, ahead of the retry
+        // and the first looks; a cut batch is the head of the full order.
+        let full = q.due(1, usize::MAX);
+        assert_eq!(full[0].0, 2);
+        assert_eq!(full[1].0, 1);
+        for max in 0..=full.len() {
+            assert_eq!(q.due(1, max), full[..max], "batch of {max}");
+        }
     }
 
     #[test]
