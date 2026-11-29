@@ -12,6 +12,32 @@ It follows Vice-Tay's `main` up to `2776268` (Nov 27, 2026) and adds the optimiz
 
 **Stability milestone — Nov 28, 2026.** Run 13 (build `a5ad07e0`, default configuration, 3840×2160, frame generation off) ran **5 hours 34 minutes** in-game and was ended by choice, with no crash — the longest session recorded on this fork. Two test runs on the previous builds had crashed ~11 minutes in (runs 11 and 12b′; minidumps kept, diagnosis in progress); on this build they did not recur. The session was an unattended soak, run to prove uptime; the fork's measured frame rate is the runs 9–10 plateau above. What changed on the way here: the wholesale merge onto the newest community base on Nov 27, then a measured landing series — texture-queue fairness with a priority class for partly-shown textures, memory accounting moved to the dispatch layer, and instrumentation that split the streaming wait in two. Full readings, including the split: [RESULTS.md](RESULTS.md).
 
+**Playable — Nov 28, 2026.** The fork is playable start-to-finish through the
+opening: prison prologue, corridor, a full conversation with the NPC Yolanda, and
+the exit cutscene, played hands-on by the owner on the 70% save. In the owner's
+words: "Officially fully playable. Not all close to stable, but playable." That
+session ended at the session cap, not in a crash. Walkable free-roam in the open
+world was already proven in runs 16–17 and in the owner's own sessions.
+
+**Measured honestly — the two profiles differ.** The ~40 rendered FPS plateau in
+runs 9–10 above is the Series S profile in the scenes measured there. On the
+Series X profile at native 3840×2160 in dense city traffic, run 25 (Nov 28,
+~18 minutes in-world, free-roam) measured a mean of 7.6 rendered FPS, median 6.9;
+runs 28V–34 on the current build lineage sit in the same ~4–11 FPS in-world band.
+No resolution cuts are used to reach any number in this README. Closing the
+Series X gap — texture delivery and the per-frame copy/asking costs underneath
+it — is the current work, and [RESULTS.md](RESULTS.md) carries the measurements
+that locate it.
+
+**Stability record, stated as measured.** Run 28V ran a full 40 minutes in-world
+with zero crashes on the current build lineage, and runs 29, 30, 31, 32, 33 and
+34 each ended clean — planned ends, zero crash signatures in their full logs.
+Against that: run 26c froze once with no minidump (unexplained, still open), and
+two crash families in parked/menu sessions have been identified from minidumps —
+a null write and a breakpoint, both inside generated image code; their signatures
+are pinned and fixes are in progress. The long-standing intermittent fault known
+here as Family A remains latent and is **not** claimed fixed.
+
 The open problem is streaming coherence, not frame rate: in streaming moments the world can be absent around the camera and the 1% low falls to single digits, and the title's memory grows unbounded (23.2 GiB private, 46.5 GiB commit at session end) toward the machine's commit ceiling. The wait is now located: ~91% of it elapses before a texture's bytes land, so the queue works the landing path — the title's submission cadence and the DirectStorage delivery underneath it. The title-memory budget waits on a measured curve from the dispatch-layer accounting.
 
 Test machine: Windows 11, Ryzen 9 9950X, RTX 4080 Super 16 GB, 32 GB DDR5.
@@ -24,13 +50,63 @@ Test machine: Windows 11, Ryzen 9 9950X, RTX 4080 Super 16 GB, 32 GB DDR5.
 
 **Windows CI.** Every push to `main` builds the diag and release binaries on Windows, so the fork is proven to compile.
 
+**Pipeline-sync flag classes.** A cache-only invalidate from the title no longer
+pays for a full drain. Verified active in-game (run 26c): across the session's
+in-world copystat intervals, sync requests split as 0 answered with the full
+drain and the cache-only class answered with no drain — in that scene, all
+steady-state sync traffic was the cache-only class.
+
+**Readback pool.** Readback buffers are pooled and reused instead of allocated
+per landing. A/B on the same scene (runs 26c/26d): pool off — 2,048 landings
+created 2,168 buffers, 3.46 s of allocation in total, worst single allocation
+21.6 ms; pool on — 26,960 landings created 56 buffers, reused 28,758, with zero
+failures, 38 ms of allocation in total and a worst single allocation of 5.0 ms.
+The pool is the shipped default in `scripts/play.ps1`.
+
+**Title-memory guards and the hardening series.** Two guards landed Nov 28:
+guest-memory reads in the streaming path go through a kernel copy instead of
+borrowing title memory directly (`3abebd31`), and rectangle readbacks check the
+source against committed memory before reading it in place (`1e74190f`). In
+run 21, the first long session carrying both, neither guard fired once — the
+paths they protect were not exercised that session, and that is recorded rather
+than assumed. A seven-commit hardening series followed on that base, each commit
+with full CI green: whole-rectangle zeroing and per-page zero-fill on fallback
+reads, a fix to the minidump exception record (crash dumps written since an
+earlier instrumentation change may carry a garbled exception record, so dumps
+are triaged by their crash-log lines rather than the record), XMem ledger gap
+fixes, a BCPack refusal counter, DirectStorage phase stamps, and
+Present/rendered fields on the frame-rate line.
+
+**API slot census and wait probe (diagnostics builds).** Every console API call
+is counted per interface slot, and every 64-bit wait's comparison code is tallied.
+First filled census: run 28V, 40 minutes in-world — device 450,370,258 calls
+across 35 slots; command lists 982,634,787 across 50; resources 18,955,743;
+command queues 762,399; fences 344,348. The wait probe counted 400,539 waits in
+the same session, every one with comparison code 7. Full tables in
+[RESULTS.md](RESULTS.md).
+
+**Ray tracing — in progress, off by default.** The title's BVH structure builder
+can be armed (`VICTORY_BVH_BUILDER=1`). In run 26d it ran for a full hands-on
+session — the log records "structure builder runs: all programs have host
+pipelines, pipelines=53" — and the NPC Yolanda rendered as a whole character for
+the first time in that session. With the builder off, the title still attempts
+the work: run 28V's census counted 1,714,618 builder-stage calls, 13,365,458
+resolves and 19,540 ray activations, all currently dropped. A known size race in
+the builder path is being measured before the consumers are switched on; ray
+tracing is not claimed finished.
+
 ## What's next
 
 One merge at a time, each A/B-measured on the 4080 Super before the next lands:
 
-1. DLSS and Streamline frame generation, descriptor-heap rework
-2. Belobug renderer patches — already in the tree, off by default; enable and bench one at a time (Port 5's headline win mostly doesn't apply on NVIDIA)
-3. Submit-path cuts (refresh/flush batching, per-list summaries), memory footprint (root-UAV declarations, snapshot pool, window budget), threading, view dedup, and the rest of the queue
+1. Texture delivery: the DirectStorage queue wait (seconds per request against
+   ~80 ms of service) — located by measurement — and the per-frame asking cost
+   in the title-memory watch, whose split is still being pinned down.
+2. Ray tracing: finish the size-race measurement, then switch the resolve and
+   ray-activation consumers on behind the builder that already runs.
+3. The two pinned crash families in generated image code (null write,
+   breakpoint), then the descriptor-heap rework and the remaining submit-path
+   cuts from the queue.
 
 ## Credits
 
