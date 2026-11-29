@@ -577,6 +577,10 @@ struct Lanes {
     refused: u64,
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
+    /// Short memory-source reads since the last info line about them, and
+    /// when that line last printed.
+    short_held: u64,
+    short_told: Option<std::time::Instant>,
     since: Option<std::time::Instant>,
 }
 
@@ -635,6 +639,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     done: Default::default(),
                     refused: 0,
                     bcpack: Default::default(),
+                    short_held: 0,
+                    short_told: None,
                     since: None,
                 }),
                 work: Condvar::new(),
@@ -829,6 +835,9 @@ fn work(scheduler: &'static Scheduler) {
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
         reading.end();
+        if let Some((source, size, options, read)) = SHORT_READ.with(|short| short.take()) {
+            warn_memory_source_short(&job, source, size, options, read);
+        }
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
@@ -860,6 +869,8 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            let memory_sources = MEMORY_SOURCES.swap(0, Ordering::Relaxed);
+            let memory_source_short = MEMORY_SOURCE_SHORT.swap(0, Ordering::Relaxed);
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
@@ -868,10 +879,19 @@ impl Lanes {
                 staging_waits = std::mem::take(&mut self.refused),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
+                memory_sources,
+                memory_source_short,
                 waiting,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            self.short_held += memory_source_short;
+            if memory_source_short > 0 && info_due(&mut self.short_told, std::time::Instant::now()) {
+                tracing::info!(
+                    "dstorage: {} memory-source reads came up short (the unread pages were zero-filled)",
+                    std::mem::take(&mut self.short_held)
+                );
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -1577,13 +1597,30 @@ fn read_bcpack_tables(path: &std::path::Path) -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| format!("invalid BCPack tables: {e}"))
 }
 
-/// Short memory-source reads: the kernel copy stopped before the whole
-/// source was read (Brief 56 Guard G1). Counted, warned once per source
-/// block; the unread tail is zero-filled and the request succeeds.
+/// Memory-source requests, and of them the ones whose kernel copy stopped
+/// before the whole source was read (Brief 56 Guard G1, Brief 59 G1
+/// amendment). Both are swapped into the debug summary every 5 s.
+static MEMORY_SOURCES: AtomicU64 = AtomicU64::new(0);
 static MEMORY_SOURCE_SHORT: AtomicU64 = AtomicU64::new(0);
 
-/// Source blocks already warned about for a short read.
+/// Source blocks (2 MiB) already warned about for a short read. Bounded by
+/// the title's address space: at most 32,768 keys.
 static MEMORY_SOURCE_WARNED: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+
+thread_local! {
+    /// The last short memory-source read on this worker, waiting for
+    /// `work` to warn about it with the job's lane and sequence, which
+    /// live on the job rather than the request: (source, size, options,
+    /// bytes read).
+    static SHORT_READ: std::cell::Cell<Option<(usize, u32, u64, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The 2 MiB block a source address falls in: the warn key for short
+/// reads, and the ledger's block definition.
+fn short_block(source: usize) -> usize {
+    source >> 21
+}
 
 /// Copies `out.len()` bytes of title memory at `source` into `out` through
 /// the kernel, never dereferencing the title pointer (Guard G1). Returns
@@ -1591,6 +1628,9 @@ static MEMORY_SOURCE_WARNED: OnceLock<Mutex<std::collections::HashSet<usize>>> =
 fn copy_title_memory(source: usize, out: &mut [u8]) -> usize {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // Counted here rather than in the two memory branches that call this:
+    // each of them reaches it once per memory-source request.
+    MEMORY_SOURCES.fetch_add(1, Ordering::Relaxed);
     let mut read = 0usize;
     // SAFETY: the kernel copies at most `out.len()` bytes into `out` and
     // reports how many it read; it fails where there is nothing to read.
@@ -1603,28 +1643,98 @@ fn copy_title_memory(source: usize, out: &mut [u8]) -> usize {
             &mut read,
         )
     };
-    if ok == 0 && read >= out.len() {
-        read = out.len();
+    if ok != 0 {
+        return read.min(out.len());
     }
-    let read = read.min(out.len());
-    out[read..].fill(0);
-    read
+    // The whole-range copy stopped at the first unreadable page and
+    // reported the bytes before it: a trustworthy prefix. Keep those and
+    // read the rest page by page, so a hole costs only its own page
+    // instead of every readable page after it.
+    fill_pages(source, out, read.min(out.len()))
 }
 
-/// Notes a short memory-source read: counts it and warns once per source
-/// block with the source address, size, options and bytes actually read.
+/// The length of the piece of a per-page copy starting at offset `at` of a
+/// source at `source`, with `remaining` bytes to go: pieces end on 4 KiB
+/// boundaries of the source address.
+fn page_piece(source: usize, at: usize, remaining: usize) -> usize {
+    (0x1000 - ((source + at) & 0xfff)).min(remaining)
+}
+
+/// The per-page half of `copy_title_memory`: `out[..done]` is already
+/// copied; the rest is zero-filled first, then read piece by piece, each
+/// failed piece left zero. Returns how many bytes were read in all.
+fn fill_pages(source: usize, out: &mut [u8], done: usize) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    out[done..].fill(0);
+    let mut got = done;
+    let mut at = done;
+    while at < out.len() {
+        let piece = page_piece(source, at, out.len() - at);
+        let mut read = 0usize;
+        // SAFETY: as in `copy_title_memory`; the piece lies inside `out`.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                (source + at) as *const _,
+                out[at..].as_mut_ptr().cast(),
+                piece,
+                &mut read,
+            )
+        };
+        if ok != 0 && read >= piece {
+            got += piece;
+        }
+        at += piece;
+    }
+    got
+}
+
+/// Notes a short memory-source read: counts it and leaves it for `work`
+/// to warn about (see `SHORT_READ`). No lock and no output on this path.
 fn note_memory_source_short(request: &Request, read: usize) {
     MEMORY_SOURCE_SHORT.fetch_add(1, Ordering::Relaxed);
+    SHORT_READ.with(|short| {
+        short.set(Some((
+            request.source as usize,
+            request.source_size,
+            request.options,
+            read,
+        )));
+    });
+}
+
+/// Warns about a short memory-source read, once per 2 MiB source block,
+/// with the lane and sequence of the job that was running.
+fn warn_memory_source_short(job: &Job, source: usize, size: u32, options: u64, read: usize) {
     let warned = MEMORY_SOURCE_WARNED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
     let fresh = warned
         .lock()
-        .map(|mut set| set.insert(request.source as usize))
+        .map(|mut set| set.insert(short_block(source)))
         .unwrap_or(false);
     if fresh {
-        eprintln!(
-            "dstorage: memory source read short: source {:#x} size {} options {:#x} read {}",
-            request.source as usize, request.source_size, request.options, read
+        tracing::warn!(
+            lane = job.lane,
+            seq = job.seq,
+            source = format_args!("{source:#x}"),
+            size,
+            options = format_args!("{options:#x}"),
+            read,
+            "dstorage: memory source read short"
         );
+    }
+}
+
+/// The throttle on the summary's occasional info lines: a line is due at
+/// the first window after its count was nonzero, then at most once a
+/// minute. `told` holds the line's last printing.
+fn info_due(told: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    match told {
+        Some(at) if now.duration_since(*at) < std::time::Duration::from_secs(60) => false,
+        _ => {
+            *told = Some(now);
+            true
+        }
     }
 }
 
@@ -2354,6 +2464,8 @@ mod tests {
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
+            short_held: 0,
+            short_told: None,
             since: None,
         }
     }
@@ -2687,5 +2799,114 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    fn page_pieces_end_on_source_page_boundaries() {
+        // An aligned source: whole pages, the last piece capped.
+        assert_eq!(page_piece(0x4000, 0, 0x2500), 0x1000);
+        assert_eq!(page_piece(0x4000, 0x1000, 0x1500), 0x1000);
+        assert_eq!(page_piece(0x4000, 0x2000, 0x500), 0x500);
+        // A source starting inside a page: the first piece is the rest of
+        // that page, then whole pages again.
+        assert_eq!(page_piece(0x4123, 0, 0x3000), 0xEDD);
+        assert_eq!(page_piece(0x4123, 0xEDD, 0x3000 - 0xEDD), 0x1000);
+    }
+
+    #[test]
+    fn short_reads_warn_once_per_2mib_block() {
+        let base = 0x2400_0000usize;
+        assert_eq!(short_block(base), short_block(base + 0x1F_FFFF));
+        assert_ne!(short_block(base), short_block(base + 0x20_0000));
+    }
+
+    #[test]
+    fn info_lines_are_due_once_then_once_a_minute() {
+        let t0 = std::time::Instant::now();
+        let mut told = None;
+        assert!(info_due(&mut told, t0));
+        assert!(!info_due(&mut told, t0 + std::time::Duration::from_secs(59)));
+        assert!(info_due(&mut told, t0 + std::time::Duration::from_secs(60)));
+    }
+
+    /// Pages of the test process, reserved together and committed per
+    /// `commit` (one bool per page), each committed page filled with its
+    /// 1-based page number.
+    struct Pages(*mut c_void);
+
+    impl Pages {
+        fn new(commit: &[bool]) -> (Pages, usize) {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            let size = commit.len() * 0x1000;
+            // SAFETY: a fresh reservation of this process's own address
+            // space, released by the guard's drop.
+            let base = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) };
+            assert!(!base.is_null(), "reserving {size} bytes failed");
+            for (i, &yes) in commit.iter().enumerate() {
+                if !yes {
+                    continue;
+                }
+                let at = (base as usize + i * 0x1000) as *mut c_void;
+                // SAFETY: inside the reservation just made.
+                let got = unsafe { VirtualAlloc(at, 0x1000, MEM_COMMIT, PAGE_READWRITE) };
+                assert_eq!(got, at, "committing page {i} failed");
+                // SAFETY: the page is committed and this process's own.
+                unsafe { std::ptr::write_bytes(at.cast::<u8>(), (i + 1) as u8, 0x1000) };
+            }
+            (Pages(base), base as usize)
+        }
+    }
+
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the reservation `new` made, released once.
+            unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn copy_title_memory_reads_a_fully_committed_source() {
+        let (_pages, base) = Pages::new(&[true, true]);
+        let mut out = [0u8; 0x2000];
+        assert_eq!(copy_title_memory(base, &mut out), 0x2000);
+        assert!(out[..0x1000].iter().all(|&b| b == 1));
+        assert!(out[0x1000..].iter().all(|&b| b == 2));
+    }
+
+    #[test]
+    fn copy_title_memory_reads_nothing_from_an_uncommitted_source() {
+        let (_pages, base) = Pages::new(&[false, false]);
+        let mut out = [0xEEu8; 0x2000];
+        assert_eq!(copy_title_memory(base, &mut out), 0);
+        assert!(out.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn copy_title_memory_keeps_the_pages_around_a_hole() {
+        let (_pages, base) = Pages::new(&[true, false, true]);
+        let mut out = [0xEEu8; 0x3000];
+        assert_eq!(copy_title_memory(base, &mut out), 0x2000);
+        assert!(out[..0x1000].iter().all(|&b| b == 1));
+        assert!(out[0x1000..0x2000].iter().all(|&b| b == 0));
+        assert!(out[0x2000..].iter().all(|&b| b == 3));
+    }
+
+    #[test]
+    fn copy_title_memory_keeps_partial_pages_around_a_hole() {
+        let (_pages, base) = Pages::new(&[true, false, true, true]);
+        let mut out = [0xEEu8; 0x3000];
+        // From 0x123 into page 1: the rest of page 1 (0xEDD bytes), page 3
+        // whole and 0x123 of page 4 are read; the hole stays zero.
+        assert_eq!(copy_title_memory(base + 0x123, &mut out), 0x2000);
+        assert!(out[..0xEDD].iter().all(|&b| b == 1));
+        assert!(out[0xEDD..0x1EDD].iter().all(|&b| b == 0));
+        assert!(out[0x1EDD..0x2EDD].iter().all(|&b| b == 3));
+        assert!(out[0x2EDD..].iter().all(|&b| b == 4));
     }
 }
