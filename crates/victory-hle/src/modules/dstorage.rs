@@ -1577,14 +1577,70 @@ fn read_bcpack_tables(path: &std::path::Path) -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| format!("invalid BCPack tables: {e}"))
 }
 
+/// Short memory-source reads: the kernel copy stopped before the whole
+/// source was read (Brief 56 Guard G1). Counted, warned once per source
+/// block; the unread tail is zero-filled and the request succeeds.
+static MEMORY_SOURCE_SHORT: AtomicU64 = AtomicU64::new(0);
+
+/// Source blocks already warned about for a short read.
+static MEMORY_SOURCE_WARNED: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+
+/// Copies `out.len()` bytes of title memory at `source` into `out` through
+/// the kernel, never dereferencing the title pointer (Guard G1). Returns
+/// how many bytes were actually read; the rest of `out` is zero-filled.
+fn copy_title_memory(source: usize, out: &mut [u8]) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0usize;
+    // SAFETY: the kernel copies at most `out.len()` bytes into `out` and
+    // reports how many it read; it fails where there is nothing to read.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            source as *const _,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            &mut read,
+        )
+    };
+    if ok == 0 && read >= out.len() {
+        read = out.len();
+    }
+    let read = read.min(out.len());
+    out[read..].fill(0);
+    read
+}
+
+/// Notes a short memory-source read: counts it and warns once per source
+/// block with the source address, size, options and bytes actually read.
+fn note_memory_source_short(request: &Request, read: usize) {
+    MEMORY_SOURCE_SHORT.fetch_add(1, Ordering::Relaxed);
+    let warned = MEMORY_SOURCE_WARNED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let fresh = warned
+        .lock()
+        .map(|mut set| set.insert(request.source as usize))
+        .unwrap_or(false);
+    if fresh {
+        eprintln!(
+            "dstorage: memory source read short: source {:#x} size {} options {:#x} read {}",
+            request.source as usize, request.source_size, request.options, read
+        );
+    }
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        // Guard G1: never borrow the title's memory; kernel-copy it into
+        // an owned buffer so a decommit under the read cannot fault here.
+        let mut bytes = vec![0; size];
+        let read = copy_title_memory(request.source as usize, &mut bytes);
+        if read < size {
+            note_memory_source_short(request, read);
+        }
+        return Ok(Cow::Owned(bytes));
     }
     let mut bytes = vec![0; size];
     read_into(request, &mut bytes)?;
@@ -1600,8 +1656,11 @@ const READ_RETRIES: u32 = 8;
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `out.len()` bytes until completion.
-        out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        // Guard G1: kernel-copy from the title's memory (see read_source).
+        let read = copy_title_memory(request.source as usize, out);
+        if read < out.len() {
+            note_memory_source_short(request, read);
+        }
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
