@@ -259,7 +259,7 @@ pub(crate) fn land(back: &Back, scratch: &mut Scratch) {
     unsafe { buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-    if copied == 1 || copied.is_multiple_of(128) {
+    if copied == 1 || copied.is_multiple_of(16) {
         let stats = back.buffer.stats();
         tracing::info!(
             copied,
