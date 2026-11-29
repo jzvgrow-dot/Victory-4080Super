@@ -781,6 +781,7 @@ pub(crate) mod stream_log {
         }
         let now = now();
         let ago = |t: Option<std::time::Instant>| now - t.map_or(0, |t| t.elapsed().as_millis() as u64);
+        let stamps = STAMPS.with(|s| s.get());
         let r = &job.request;
         // Destination identity (Brief 46, Deliverable 2): the join key to
         // the texture side's T lines is the title address. `A` + address
@@ -807,8 +808,12 @@ pub(crate) mod stream_log {
         } else {
             ("A", r.destination as usize, 0, String::new())
         };
+        // The five trailing fields are the phase stamps (Brief 59 §3):
+        // s_pre, s_read, s_fill, s_note in µs since the job started
+        // (0 = not taken), then cyc, the worker thread's raw cycle
+        // delta over the request.
         line(format_args!(
-            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}\t{kind}\t{:x}\t{:x}\t{runs}\t{}",
+            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}\t{kind}\t{:x}\t{:x}\t{runs}\t{}\t{}\t{}\t{}\t{}\t{}",
             job.lane,
             job.seq,
             r.source as usize,
@@ -822,7 +827,12 @@ pub(crate) mod stream_log {
             result.err().unwrap_or(0),
             first,
             shown,
-            ago(job.note.admitted)
+            ago(job.note.admitted),
+            stamps.pre,
+            stamps.read,
+            stamps.fill,
+            stamps.note,
+            stamps.cyc
         ));
     }
 }
@@ -839,7 +849,9 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
+        stamp_reset(started);
         let result = execute(&job.request);
+        stamp_cycles_end();
         reading.end();
         if let Some((source, size, options, read)) = SHORT_READ.with(|short| short.take()) {
             warn_memory_source_short(&job, source, size, options, read);
@@ -1785,6 +1797,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         if read < size {
             note_memory_source_short(request, read);
         }
+        stamp_read();
         return Ok(Cow::Owned(bytes));
     }
     let mut bytes = vec![0; size];
@@ -1801,6 +1814,134 @@ static READING: AtomicU64 = AtomicU64::new(0);
 static BCPACK_REFUSED: AtomicU64 = AtomicU64::new(0);
 static BCPACK_REFUSED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// One request's phase stamps (Brief 59 §3): microseconds since the
+/// job's start for the destination opening (`pre`), the source read
+/// (`read`), the fill (`fill`) and the notices (`note`) — 0 where a
+/// phase was not reached — plus the worker thread's cycle delta over
+/// the request (`cyc`, raw cycles; the readout converts, as the rate
+/// varies with the processor's state). Written only while the stream
+/// log is on; with it off, nothing here costs anything and the R line
+/// is unchanged.
+#[derive(Clone, Copy)]
+struct Stamps {
+    start: Option<std::time::Instant>,
+    pre: u64,
+    read: u64,
+    fill: u64,
+    note: u64,
+    cycles_start: u64,
+    cyc: u64,
+}
+
+thread_local! {
+    /// The stamps of the request this worker is running: reset by `work`
+    /// before `execute`, read by `stream_log::request` on the same
+    /// thread after it.
+    static STAMPS: std::cell::Cell<Stamps> = const {
+        std::cell::Cell::new(Stamps {
+            start: None,
+            pre: 0,
+            read: 0,
+            fill: 0,
+            note: 0,
+            cycles_start: 0,
+            cyc: 0,
+        })
+    };
+}
+
+// `QueryThreadCycleTime` is not in the windows-sys bindings; declared
+// here as in victory-gpu's timeline report.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+}
+
+/// This thread's cycle count, for the `cyc` delta.
+fn thread_cycles() -> u64 {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    let mut cycles = 0u64;
+    // SAFETY: the current thread's pseudo-handle; the count is written
+    // through the out pointer, and a failure leaves the 0.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    cycles
+}
+
+/// Resets the stamp set for a job starting at `start` and takes the
+/// first cycle reading. Called by `work` immediately before `execute`.
+fn stamp_reset(start: std::time::Instant) {
+    if stream_log::on() {
+        STAMPS.with(|s| {
+            s.set(Stamps {
+                start: Some(start),
+                pre: 0,
+                read: 0,
+                fill: 0,
+                note: 0,
+                cycles_start: thread_cycles(),
+                cyc: 0,
+            });
+        });
+    }
+}
+
+/// Takes one phase stamp: microseconds since the job's start.
+fn stamp(slot: fn(&mut Stamps) -> &mut u64) {
+    if !stream_log::on() {
+        return;
+    }
+    STAMPS.with(|s| {
+        let mut stamps = s.get();
+        if let Some(start) = stamps.start {
+            *slot(&mut stamps) = start.elapsed().as_micros() as u64;
+            s.set(stamps);
+        }
+    });
+}
+
+fn stamp_pre() {
+    stamp(|s| &mut s.pre);
+}
+
+/// The page path's `pre`: the destination counts as opened at its first
+/// page window, so later windows do not move the stamp.
+fn stamp_pre_once() {
+    if !stream_log::on() {
+        return;
+    }
+    STAMPS.with(|s| {
+        let mut stamps = s.get();
+        if stamps.pre == 0 && let Some(start) = stamps.start {
+            stamps.pre = start.elapsed().as_micros() as u64;
+            s.set(stamps);
+        }
+    });
+}
+
+fn stamp_read() {
+    stamp(|s| &mut s.read);
+}
+
+fn stamp_fill() {
+    stamp(|s| &mut s.fill);
+}
+
+fn stamp_note() {
+    stamp(|s| &mut s.note);
+}
+
+/// Closes the cycle delta. Called by `work` immediately after `execute`.
+fn stamp_cycles_end() {
+    if !stream_log::on() {
+        return;
+    }
+    STAMPS.with(|s| {
+        let mut stamps = s.get();
+        stamps.cyc = thread_cycles().wrapping_sub(stamps.cycles_start);
+        s.set(stamps);
+    });
+}
+
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;
 
@@ -1812,6 +1953,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if read < out.len() {
             note_memory_source_short(request, read);
         }
+        stamp_read();
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
@@ -1852,6 +1994,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    stamp_read();
     result
 }
 
@@ -1870,10 +2013,12 @@ fn into_destination(
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
         let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+        stamp_pre();
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
+        stamp_fill();
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
@@ -1883,6 +2028,7 @@ fn into_destination(
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
+        stamp_note();
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
@@ -1908,6 +2054,7 @@ fn into_destination(
         );
         pages = now;
     }
+    stamp_note();
     Ok(())
 }
 
@@ -1921,7 +2068,9 @@ fn into_pages(
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+        stamp_pre_once();
         let filled = fill(window.bytes()).map(drop);
+        stamp_fill();
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
@@ -1943,6 +2092,7 @@ fn into_pages(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
+        stamp_fill();
         super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
