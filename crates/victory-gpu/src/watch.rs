@@ -1419,8 +1419,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let _range = Asking::hold(first, last);
     #[cfg(feature = "diagnostics")]
     {
-        crate::copystat::add(crate::copystat::C::AskHoldUs, hold_began.elapsed().as_micros() as u64);
-        crate::copystat::add(crate::copystat::C::AskNotesUs, ask_began.elapsed().as_micros() as u64 - hold_began.elapsed().as_micros() as u64);
+        let hold_us = hold_began.elapsed().as_micros() as u64;
+        let total_us = ask_began.elapsed().as_micros() as u64;
+        crate::copystat::add(crate::copystat::C::AskHoldUs, hold_us);
+        crate::copystat::add(crate::copystat::C::AskNotesUs, total_us.saturating_sub(hold_us));
     }
     #[cfg(feature = "diagnostics")]
     let notes_began = std::time::Instant::now();
