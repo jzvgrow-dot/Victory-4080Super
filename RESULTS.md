@@ -217,3 +217,327 @@ run 10 — a counter for GPU writes declared on placed shadows landed
 after run 13 (7a719f5d) and takes its first reading in the next run;
 and the memory budget, whose accounting now sits at the right layer
 but whose curve is still too sparse to set a cap from.
+
+## Runs 14–24 — November 28, 2026
+
+Eleven sessions on the Series X profile at native 3840×2160, all
+file-logged in full from launch. Test machine unchanged: Ryzen 9
+9950X, RTX 4080 Super 16 GB, 32 GB DDR5, Windows 11, Direct3D 12.
+The day's through-line: run 13's streaming wait was chased down the
+landing path, two title-memory guards landed, and the fork became
+playable in the owner's hands.
+
+### Run 14 — the queue, measured
+
+Build 12. ~39 minutes in-world, ended at the session cap; no crash.
+Five frame-rate polls: presented settled at ~10.7–11.3 FPS (rendered
+~10.2–11.1), frame time ~81 ms; host memory 8.5–9.6 GB, under the
+fork's 16 GB working cap. The run's stream log held 97,530 requests:
+mean request total 5,858 ms, of which enqueue→start was 5,706 ms
+(97.4%) and service 152 ms — the wait is queueing, not reading.
+BCPack refusals: 1,883, all in the first ~13 minutes of streaming.
+
+### Run 15 — a crash inside the known window
+
+Build 11. Crashed about 12 minutes in-world; one minidump kept. The
+dump's signature matches the intermittent fault tracked here as
+Family A — an access-violation read at a fixed offset inside a
+64 KiB-aligned block, in the C runtime's copy routine — the same
+family as runs 1, 4, 11 and 12b′. Before the crash the session sat
+in the ~10–11 presented FPS band. Family A remains latent; it is
+not fixed.
+
+### Run 16 — first session past the crash window
+
+Build 17, the first carrying the two title-memory guards (G1/G2,
+landed that day — see the README's change list). The session ran
+past the 11–13-minute window in which runs 11, 12b′ and 15 crashed,
+with no crash: the first guarded session to clear it. The stamped
+wait split held at ~90% before the bytes land.
+
+### Run 17 — the walk test
+
+Build 17. The scripted walk test completed in-world — the second
+clean session on the guards build, and the run that established
+walkable free-roam ahead of the owner's hands-on sessions. Wait
+split ~93% before the bytes land.
+
+### Run 18 — the split holds
+
+A further measurement session in the run 13 line: the stamped split
+of the streaming wait again put ~93% of it before the texture's
+bytes land.
+
+### Run 19 — the stream-log overwrite, root-caused
+
+This run's log forensics found why per-request stream lines went
+missing in earlier sessions: the lines were written to a file
+shared across runs, and a later phase overwrote earlier runs'
+lines. Fixed by giving each run its own stream-log file
+(`68f2a1b7`); verified in run 20. Its own stamped split was the
+highest of the series: ~97.5% of the wait before the bytes land.
+
+### Run 20 — the fix, verified by arithmetic
+
+With per-run stream-log names, the run's stream lines reconcile
+exactly: 23,968 lines = 15,720 W lines + 8,248 F lines, nothing
+overwritten. Wait split ~93.7% before the bytes land.
+
+### Run 21 — the guards' first long session
+
+Build 17, both title-memory guards in. Full 40-minute session.
+Neither guard fired once in the whole log (0/0) — recorded as
+measured: the paths they protect were not exercised, not that the
+faults are gone. The machine was not the bottleneck: CPU 22.4%
+across the session, disk queue mean 35.2, and on the stream side
+the read phase accounted for 97.3% of stamped request time while
+the wait before it stayed ~97% of the total.
+
+### Run 22 — the split holds again
+
+Another measurement session in the same line: stamped split ~93%
+of the wait before the bytes land.
+
+### Run 23 — the owner's playthrough
+
+The owner played this session hands-on: prison prologue, corridor,
+the full conversation with the NPC Yolanda, and the exit cutscene,
+settling at ~10–11 FPS in real play — the session behind the
+README's "Playable" verdict. It also closed a false alarm: a
+report that presents had "frozen at 17" was traced to a
+power-of-two logging artifact in the present counter, not a stall.
+The session ended at its cap while the owner was playing.
+
+### Run 24 — a clean 40 minutes at default configuration
+
+A default-configuration stability run: the full 40 minutes, no
+crash, ended at the cap; the presented rate settled at a ~10 FPS
+late plateau. Final texture-wait readout: 2,740,049 textures shown
+from memory at a 302 ms mean; the waited class held 23,794 samples
+at a 26,699 ms mean, with ~93.3% of the stamped wait again before
+the bytes land. The session's first save-checkpoint write was
+caught and preserved as a checkpoint save for later sessions.
+
+Across runs 13–25, every stamped session puts ~86–98% of the
+streaming wait before the texture's bytes land. That consistency
+is what moved the work from the fill path to the delivery path —
+the queue measurements in runs 29–34 below.
+
+## Runs 25–34 — November 28–29, 2026
+
+Ten sessions (run 26 splits into four lettered attempts) on the
+Series X profile at native 3840×2160, all file-logged in full from
+launch. Test machine unchanged.
+
+### Run 25 — the 70% save, driven by the owner
+
+~18 minutes in-world free-roam in open-world Leonida on a community
+70% save — deployed that evening from the community save share and
+verified byte-exact against the source — no crash, ended on the
+owner's word. In-world frame rate over 194 samples: **mean 7.6 FPS,
+median 6.9**, last-50 mean 5.3 in the densest traffic. Median frame
+145.7 ms. This is the honest Series X dense-city figure for this
+build generation, and the baseline the current texture-delivery
+work is measured against. One visible artifact from this session —
+an explosion rendering wrong — was later shown to be
+geometry-shaped, not corrupted texture bytes; it is tracked with
+the rendering work, not the texture path.
+
+### Run 26a — stalled before the world
+
+The first verification attempt for the sync-class and readback-pool
+work never entered the world: after the account-picker press it sat
+in a static title state — texture arrivals frozen at exactly 3,889,
+generated frame rate 0.0 throughout, process memory collapsing. It
+was ended externally after ~23 minutes; no crash. Not a
+verification: no in-game sync samples exist in it. The cause
+surfaced in run 26b.
+
+### Run 26b — same stall, cause found
+
+The second attempt stalled identically (arrivals frozen at exactly
+4,000; one picker press changed nothing). Comparing launch flags
+across the night's evidence found a clean correlation: both
+stalled runs launched with the Series S console flag, while every
+in-world run of the night used Series X. Later runs returned to
+Series X and entered the world normally.
+
+### Run 26c — sync classes verified; the pool's off leg; one freeze
+
+In-world on the verified build. The session's copystat intervals
+verify the pipeline-sync flag classes in-game: 0 syncs answered
+with a full drain, and the cache-only invalidate class answered
+with no drain throughout — in that scene, all steady-state sync
+traffic was the cache-only class. This run is also the readback
+pool's OFF leg (table under run 26d). It froze once, abruptly,
+with no minidump and no crash signature; that freeze is
+unexplained and remains open.
+
+### Run 26d — the readback pool A/B; the RT builder armed
+
+The same pair A/B-tested the readback pool on the same scene:
+
+| | Landings | Buffers created | Reused | Failures | Allocation total | Worst single |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pool off (26c) | 2,048 | 2,168 | 0 | — | 3.46 s | 21.6 ms |
+| Pool on (26d) | 26,960 | 56 | 28,758 | 0 | 38 ms | 5.0 ms |
+
+Landing throughput roughly tripled. The pool was adopted as the
+`scripts/play.ps1` default.
+
+Run 26d also ran with the BVH structure builder armed from launch
+(`VICTORY_BVH_BUILDER=1`). The log records the builder engaged —
+"structure builder runs: all programs have host pipelines,
+pipelines=53" — with repeated structure-store lines through the
+session. The owner rated it the best-looking session of the
+evening, and the NPC Yolanda rendered as a whole character for the
+first time. Some textures still disappeared and reappeared during
+the session; the builder's consumers (resolve, ray activation)
+were not yet on.
+
+### Run 27 — a crash in the new census instrument, root-caused and fixed
+
+The first run with the API slot census on crashed deterministically
+at startup, twice: an access violation reading `0x300000048`, about
+two seconds after title start. Root cause: the census's counting
+trampoline assumed the first argument register always holds the
+interface pointer; for methods that return a struct by value, that
+register is the caller's hidden return buffer instead. The fix
+gives the census a second trampoline shape that recovers the
+interface through the correct register, applied to exactly the
+slots that need it. A scan of the whole API surface found three
+affected device slots: `0xc8`, `0xd0` and `0x360`. Verified in
+run 28V below.
+
+### Run 27b — the census-off A/B
+
+Same stack as run 27 with the census off, everything else
+identical: it booted healthy and reached the title — clearing the
+stack's other five commits and leaving the census trampoline as
+the sole crasher. The session then parked at a static scene
+(frame rate flat at the 120 menu cap, texture arrivals frozen at
+2,520) and was ended early by decision once its readout was
+banked. It contributed 25,552 stream-log requests from its active
+window.
+
+### Run 28 — two parked instances, one signature
+
+Two parallel instances left parked at the picker crashed together
+~34 minutes in, both with the same fault: an access-violation
+write to address 0 inside generated image code
+(`victory-image +0x2215c35`). Neither ever entered the world —
+texture arrivals never unfroze. Both dumps carry the null-write
+signature pinned in the crash work below.
+
+### Run 28V — the filled census, and 40 clean minutes
+
+The verification run for the census fix, with the census, the wait
+probe and the ray-tracing census all on. It passed the exact point
+that killed run 27 within the first minute and ran the full
+40 minutes in-world with **zero crash, panic or Breakpad
+signatures** in its 448,091-line log. Final census print,
+cumulative for the session:
+
+| Interface | Calls | Slots used |
+| --- | ---: | ---: |
+| Device | 450,370,258 | 35 |
+| Command list | 982,634,787 | 50 |
+| Resource | 18,955,743 | 5 |
+| Command allocator | 2,489,772 | 3 |
+| Command queue | 762,399 | 5 |
+| Fence | 344,348 | 2 |
+| Root signature | 34,556 | 2 |
+| Descriptor heap | 20 | 2 |
+| Pipeline state | 53 | 1 |
+
+The three struct-returning device slots that crashed run 27 were
+counted safely all session: slot `0xc8` 157,991 times, slot
+`0x360` 88,438 times, and slot `0xd0` — `GetCustomHeapProperties`,
+the exact call that killed run 27 — 3 times.
+
+The wait probe counted **400,539 waits, every one with comparison
+code 7**: a mask-dropping defect in the wait path exists in code,
+but it did not fire once in 400,539 waits this session.
+
+The ray-tracing census, with the builder off, is the baseline for
+the RT work: the title attempted 1,714,618 builder-stage calls
+(0 ran), 13,365,458 resolves (0 ran) and 19,540 ray activations
+(0 ran); reads by address were served 309,301 of 309,301. In-world
+frame rate across the session's polls: 6.5–10.8 FPS, closing at
+7.8–7.9.
+
+### Run 29 — the heap-sync costing
+
+A costing run for the descriptor heap-sync pass (1,514 samples):
+pass total median 16.86 ms/frame. The split: asking (taking)
+7.76 ms, reading-and-comparing 1.67 ms, making 6.20 ms. The mirror
+work proper — reading + making — medians 7.97 ms/frame, above the
+5 ms gate set for it, so mechanism work on the pass is justified;
+and the asking component is as large as the mirror work itself.
+Frame rate slid across the session's polls from the 7.5–9.7 band
+to 6.0–7.0. Clean end at the 40-minute cap, zero crash signatures.
+
+### Run 30 — read ordering works; the queue is the wait
+
+The DirectStorage ordering run (merge ordering on; 122,139
+requests parsed). Ordering measurably works on its own metric:
+total seek distance in started order was 71.6% lower than the
+enqueue-order counterfactual on the same requests. It did not
+move the wait: queue wait (started − enqueued) averaged 4,271 ms
+against 78 ms of service — ~98% of a request's life is spent
+waiting to be picked up. Merging shows no evidence of firing at
+scale. The log carried no waited-texture summary lines, so no
+waited-texture saving is claimed from this run. Peak memory
+15.2 GB, under the 16 GB cap. Clean end at the cap.
+
+### Run 31 — the fine-grained sync A/B: ruled out
+
+The same costing with fine-grained sync on (2,572 split samples):
+mirror work moved only 7.97 → 7.46 ms while the pass total
+regressed 16.86 → 20.82 ms and asking rose to 11.60 ms.
+Fine-grained sync does not win, and widening the sync parallelism
+is ruled out with it. In-world frame rate held ~4.2–5.1 FPS.
+Clean end at the cap, zero crash signatures.
+
+### Run 32 — the asking split, instrumented
+
+An instrumented run built to split the asking cost three ways
+(lock hold / journal / kernel query). It settled at ~5–6 FPS and
+ended clean at the cap. The first readout pointed at the kernel
+write-watch path, but a later audit found the lines quoted were
+not the heap-sync split line the instrument was built to read —
+so the asking verdict stands open, recorded here as unmeasured
+rather than decided.
+
+### Run 33 — the ordering A/B, FIFO leg
+
+Ordering off (FIFO), same build as run 32: 89,601 stream requests
+in the log's covered window — queue wait mean 5,315.8 ms, service
+mean 168.5 ms. In-world frame rate averaged 7.17 FPS across 342
+samples. Clean planned end at the readout, zero crash signatures.
+Its stream log covers only the first ~6 minutes in-world, which
+matters for the comparison in run 34.
+
+### Run 34 — the ordering A/B, ordered leg; verdict undecided
+
+Ordering on: 113,562 requests — queue wait mean 4,847.5 ms,
+service mean 80.4 ms. Against run 33 that is ~9% off the queue
+wait, and the multi-second pickup wait survives reordering:
+ordering is not the lever for the wait. The two legs covered
+different in-world windows (run 33's log ~6 minutes; this run
+~17 minutes before its cap), so the ordering verdict is recorded
+as undecided pending a matched-window control run. One mid-run
+memory poll read 17.7 GB before the reading fell back under the
+cap by the final poll. Clean end at the cap, zero crash
+signatures.
+
+### Crash work — two more families pinned
+
+Minidump analysis of the parked/menu-session crashes from Nov 29
+identified two further signatures, both inside generated image
+code and both distinct from Family A and from the run 27 census
+defect: a **null write** (access violation writing address 0;
+3 minidumps, one faulting instruction) and a **breakpoint**
+(exception `0x80000003`; at least 9 minidumps, one faulting
+instruction). Signatures are pinned; fixes are in progress.
+Family A itself remains latent and unfixed.
