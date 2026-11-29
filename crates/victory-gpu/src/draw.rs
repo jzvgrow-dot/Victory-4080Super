@@ -950,8 +950,47 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Rectangle-fallback reads that found their vertex pages uncommitted and
-/// used the zero-filled buffer instead of borrowing title memory (G2).
+/// dropped the rectangles instead of borrowing title memory (G2, G2').
 static RECT_FALLBACK_UNCOMMITTED: AtomicU64 = AtomicU64::new(0);
+/// Rectangle reads whose kernel copy failed and took the fallback path at
+/// all: the denominator of `RECT_FALLBACK_UNCOMMITTED` (G2').
+static RECT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Since the start: rectangle reads whose kernel copy failed, and of those
+/// the ones whose vertex pages probed uncommitted and whose rectangles
+/// were dropped. The first is never less than the second.
+pub(crate) fn rect_fallbacks() -> (u64, u64) {
+    (
+        RECT_FALLBACKS.load(Ordering::Relaxed),
+        RECT_FALLBACK_UNCOMMITTED.load(Ordering::Relaxed),
+    )
+}
+
+/// Fills the rectangle scratch `dst` (six vertices per rectangle) from
+/// `src` (three per rectangle). `failed` says the kernel read of the
+/// vertices failed; `in_place` says `src` borrows the title's pages, which
+/// the caller just probed committed.
+///
+/// A failed read that cannot borrow in place may have written the first
+/// pages of its buffer before failing, so `src` can hold real vertices
+/// ahead of zeros; expanding from it can join a real vertex to zeros, a
+/// spike to the origin. Instead the whole destination is zeroed and the
+/// rectangles are dropped: zeroed vertices draw nothing. No expansion is
+/// ever made from a part-read buffer.
+fn rect_fill(
+    src: &[u8],
+    failed: bool,
+    in_place: bool,
+    dst: &mut [u8],
+    stride: usize,
+    elements: &[(u32, u32)],
+) {
+    if failed && !in_place {
+        dst.fill(0);
+        return;
+    }
+    crate::primitive::expand_rects(src, dst, stride, elements);
+}
 
 /// `n` consecutive dynamic slots of `host` ([`crate::descriptor::host::HostHeap::dynamic`]).
 /// With none free, the flights in the air are landed first, which gives
@@ -4507,12 +4546,15 @@ impl State {
                 // The in-place read is only safe while the pages are still
                 // committed: a failed kernel read can mean the title has
                 // unmapped them mid-stream. Probe before borrowing, under
-                // the reading lock (I6); uncommitted pages fall back to the
-                // zero-filled buffer, the partly-mapped treatment.
+                // the reading lock (I6); uncommitted pages drop the
+                // rectangles instead (`rect_fill`).
                 let in_place = held.is_some() && crate::texture::committed(from as *const u8, n * 3 * stride);
-                if held.is_some() && !in_place {
-                    RECT_FALLBACK_UNCOMMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    once!("rectangle fallback found uncommitted vertex pages; the zero-filled buffer is used");
+                if held.is_some() {
+                    RECT_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if !in_place {
+                        RECT_FALLBACK_UNCOMMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        once!("rectangle fallback found uncommitted vertex pages; the rectangles are dropped for this read");
+                    }
                 }
                 // SAFETY: the vertices lie in a title buffer (checked when
                 // recorded) and the scratch memory is the list's. The
@@ -4524,7 +4566,7 @@ impl State {
                         std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride),
                     )
                 };
-                crate::primitive::expand_rects(src, dst, stride, &elements);
+                rect_fill(src, held.is_some(), in_place, dst, stride, &elements);
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
@@ -5477,7 +5519,7 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{View, is_depth_companion, is_depth_srv, staging_budget_per_frame};
+    use super::{View, is_depth_companion, is_depth_srv, rect_fill, staging_budget_per_frame};
 
     #[test]
     fn depth_srv_checks_the_plane_not_the_number_of_levels() {
@@ -5528,6 +5570,43 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    /// One rectangle of three 4-byte vertices, expanded with no elements:
+    /// the six slots are (v0, v1, v2) and (v0, v2, v0).
+    fn rect_expansion(src: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in [0, 1, 2, 0, 2, 0] {
+            out.extend_from_slice(&src[i * 4..(i + 1) * 4]);
+        }
+        out
+    }
+
+    #[test]
+    fn rect_fill_drops_rectangles_whose_read_failed_on_uncommitted_pages() {
+        // A part-read buffer: real vertices ahead of zeros. Expanding from
+        // it would join a real vertex to zeros; the scratch must come out
+        // all zeros instead, with no byte of the buffer reaching it.
+        let src: Vec<u8> = (1..=12u8).collect();
+        let mut dst = [0xEEu8; 24];
+        rect_fill(&src, true, false, &mut dst, 4, &[]);
+        assert!(dst.iter().all(|&b| b == 0), "destination not all zeros: {dst:?}");
+    }
+
+    #[test]
+    fn rect_fill_expands_a_completed_read() {
+        let src: Vec<u8> = (1..=12u8).collect();
+        let mut dst = [0u8; 24];
+        rect_fill(&src, false, false, &mut dst, 4, &[]);
+        assert_eq!(dst.as_slice(), rect_expansion(&src).as_slice());
+    }
+
+    #[test]
+    fn rect_fill_expands_an_in_place_borrow_after_a_failed_read() {
+        let src: Vec<u8> = (1..=12u8).collect();
+        let mut dst = [0u8; 24];
+        rect_fill(&src, true, true, &mut dst, 4, &[]);
+        assert_eq!(dst.as_slice(), rect_expansion(&src).as_slice());
     }
 }
 

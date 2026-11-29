@@ -11355,6 +11355,10 @@ impl Meter {
                 );
                 crate::tiles::status();
                 {
+                    let (fallbacks, uncommitted) = crate::draw::rect_fallbacks();
+                    tracing::info!("rect fallbacks {fallbacks} ({uncommitted} uncommitted)");
+                }
+                {
                     let [queued, due, away, partly, oldest] =
                         [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
                     let [same, parts, tails] =
