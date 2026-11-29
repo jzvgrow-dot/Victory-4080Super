@@ -1194,6 +1194,11 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Time spent inside `Present` since the last frame-rate line, in
+/// microseconds (Brief 59 §4): the part of the frame the submission
+/// fields structurally miss, accumulated on the presenting thread.
+static PRESENT_US: [std::sync::atomic::AtomicU64; 1] = [std::sync::atomic::AtomicU64::new(0)];
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -11173,6 +11178,9 @@ struct Meter {
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
+    /// Frames begun (`crate::frame::current`) at the last line: the
+    /// rendered count beside the presented one.
+    begun: u64,
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
@@ -11188,6 +11196,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
+            begun: crate::frame::current(),
             logged: now,
             caption: None,
         }
@@ -11228,12 +11237,15 @@ impl Meter {
             return;
         }
         let drawn = crate::draw::drawn();
+        let begun = crate::frame::current();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         METER_FPS_TENTHS.store((fps * 10.0) as u32, Ordering::Relaxed);
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        let rendered = (begun - self.begun) as f64 / frames;
+        (self.since, self.frames, self.drawn, self.begun) =
+            (std::time::Instant::now(), 0, drawn, begun);
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
         // ([`meter_lines`]), not by the presenting thread, the lane: about
@@ -11250,6 +11262,7 @@ impl Meter {
             let [cpu, gpu] = [0, 1].map(|i| {
                 SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
             });
+            let present = PRESENT_US[0].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
             let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
                 let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
                 PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
@@ -11452,7 +11465,7 @@ impl Meter {
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-                     GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
+                     GPU; {present:.1} in Present; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame ({rendered:.0} rendered/frame), \
                      dropped {dropped:.0} without a host pipeline ({making} being made) and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
@@ -11900,6 +11913,10 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            // The fps line's Present field (Brief 59 §4): two instants
+            // bracket the status computation, both branches — the span
+            // above feeds the timeline report, not the fps line.
+            let present_started = std::time::Instant::now();
             let status = if p.framegen {
                 let ui = panel_copy.as_ref().and_then(|panel| panel.ui.as_ref());
                 let registered = game_ui.is_some() || crate::framegen::set_ui(ui);
@@ -11923,6 +11940,10 @@ impl Host {
             } else {
                 p.swap_chain.Present(0, DXGI_PRESENT(0))
             };
+            PRESENT_US[0].fetch_add(
+                present_started.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
