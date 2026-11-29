@@ -66,6 +66,9 @@ $resWanted = if ($menu['VICTORY_MENU_RES'] -in '1440', '1080', '720', 'native') 
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
+    # The readback pool (Brief 65 A/B, Run 26: allocations per landing fell
+    # from 1.06 to 0.006 and total allocation time 91x); unset to disable.
+    VICTORY_READBACK_POOL = '1'
     VICTORY_TITLE_PRIORITIES = '0'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'faults'
 }
