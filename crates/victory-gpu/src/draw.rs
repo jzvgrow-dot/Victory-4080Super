@@ -949,6 +949,9 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Rectangle-fallback reads that found their vertex pages uncommitted and
+/// used the zero-filled buffer instead of borrowing title memory (G2).
+static RECT_FALLBACK_UNCOMMITTED: AtomicU64 = AtomicU64::new(0);
 
 /// `n` consecutive dynamic slots of `host` ([`crate::descriptor::host::HostHeap::dynamic`]).
 /// With none free, the flights in the air are landed first, which gives
@@ -4501,11 +4504,23 @@ impl State {
                 // and this is the thread that submits.
                 let mut read = vec![0u8; n * 3 * stride];
                 let held = (!crate::host::read_into(from as *const u8, &mut read)).then(crate::watch::title_memory_reading);
+                // The in-place read is only safe while the pages are still
+                // committed: a failed kernel read can mean the title has
+                // unmapped them mid-stream. Probe before borrowing, under
+                // the reading lock (I6); uncommitted pages fall back to the
+                // zero-filled buffer, the partly-mapped treatment.
+                let in_place = held.is_some() && crate::texture::committed(from as *const u8, n * 3 * stride);
+                if held.is_some() && !in_place {
+                    RECT_FALLBACK_UNCOMMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    once!("rectangle fallback found uncommitted vertex pages; the zero-filled buffer is used");
+                }
                 // SAFETY: the vertices lie in a title buffer (checked when
-                // recorded) and the scratch memory is the list's.
+                // recorded) and the scratch memory is the list's. The
+                // in-place borrow happens only when `committed` just probed
+                // the whole range, with the reading lock held throughout.
                 let (src, dst) = unsafe {
                     (
-                        if held.is_some() { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) } else { &read[..] },
+                        if in_place { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) } else { &read[..] },
                         std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride),
                     )
                 };
