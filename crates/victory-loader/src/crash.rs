@@ -19,8 +19,9 @@ use windows_sys::Win32::Foundation::{
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A,
-    MINIDUMP_EXCEPTION_INFORMATION, ReadProcessMemory, RtlLookupFunctionEntry, RtlVirtualUnwind,
-    SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    MINIDUMP_EXCEPTION_INFORMATION, MINIDUMP_USER_STREAM, MINIDUMP_USER_STREAM_INFORMATION,
+    ReadProcessMemory, RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter,
+    UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -629,11 +630,13 @@ unsafe fn record_fault(info: *mut EXCEPTION_POINTERS) {
     buf.len = 0;
     let _ = writeln!(
         buf,
-        "FAULT {} code {:#010x} {kind} {at:#x} thread {}",
+        "FAULT {} code {:#010x} {kind} {at:#x} thread {} ledger {} entries t {}",
         seen + 1,
         code as u32,
         // SAFETY: plain query of the faulting thread.
-        unsafe { GetCurrentThreadId() }
+        unsafe { GetCurrentThreadId() },
+        crate::ledger::total(),
+        LedgerClock(crate::ledger::now())
     );
     // The faulting thread's name, where the system has one.
     let mut name: windows_sys::core::PWSTR = std::ptr::null_mut();
@@ -715,7 +718,7 @@ unsafe fn record_fault(info: *mut EXCEPTION_POINTERS) {
         let Some(entry) = crate::ledger::read(seq) else {
             break;
         };
-        if entry.address >> 21 == block || entry.address == 0 && block == 0 {
+        if crate::ledger::touches_block(entry.address, entry.size, block) {
             let _ = writeln!(
                 buf,
                 "  ledger #{seq} op {} t {}us tid {} at {:#x} size {:#x} kind {:#x} flags {:#x} result {:#x}",
@@ -757,6 +760,21 @@ unsafe fn record_fault(info: *mut EXCEPTION_POINTERS) {
     let _ = writeln!(buf, "FAULT {} minidump written: {}", seen + 1, dumped);
     fault_write(buf);
     FAULT_BUSY.store(false, Ordering::Release);
+}
+
+/// The ledger clock as the FAULT line prints it: the microseconds, or
+/// `-` before the first recorded entry has set the epoch (Brief 59
+/// gap 6). A Display wrapper so the handler needs no allocation and no
+/// formatting branch at the call site.
+struct LedgerClock(Option<u64>);
+
+impl std::fmt::Display for LedgerClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(us) => write!(f, "{us}us"),
+            None => f.write_str("-"),
+        }
+    }
 }
 
 // The exception record handed to `MiniDumpWriteDump` is the windows-sys
@@ -824,6 +842,28 @@ unsafe fn fault_dump(info: *mut EXCEPTION_POINTERS, n: u64) -> bool {
         ExceptionPointers: info,
         ClientPointers: 0,
     };
+    // The ledger rides along as two user streams (Brief 59 gap 5′), so a
+    // dump carries the fault's memory history: 0x1_0000 is the ring's raw
+    // bytes, 0x1_0001 the total, whose value tells a reader which slot is
+    // newest. Both buffers are statics; the stream array is a local that
+    // outlives the call. Nothing is allocated in the handler.
+    let (ring, ring_len) = crate::ledger::ring_bytes();
+    let mut streams = [
+        MINIDUMP_USER_STREAM {
+            Type: 0x1_0000,
+            BufferSize: ring_len as u32,
+            Buffer: ring as *mut std::ffi::c_void,
+        },
+        MINIDUMP_USER_STREAM {
+            Type: 0x1_0001,
+            BufferSize: 8,
+            Buffer: crate::ledger::total_address() as *mut std::ffi::c_void,
+        },
+    ];
+    let user_streams = MINIDUMP_USER_STREAM_INFORMATION {
+        UserStreamCount: streams.len() as u32,
+        UserStreamArray: streams.as_mut_ptr(),
+    };
     // MiniDumpWithProcessThreadData | MiniDumpWithFullMemoryInfo |
     // MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory.
     const DUMP_TYPE: u32 = 0x0100 | 0x0800 | 0x1000 | 0x4000;
@@ -836,7 +876,7 @@ unsafe fn fault_dump(info: *mut EXCEPTION_POINTERS, n: u64) -> bool {
             f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
             DUMP_TYPE,
             &exception,
-            std::ptr::null(),
+            std::ptr::from_ref(&user_streams).cast(),
             std::ptr::null(),
         )
     };

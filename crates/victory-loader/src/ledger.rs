@@ -36,6 +36,10 @@ pub mod op {
 /// One ring slot: eight words, each its own atomic so a reader in the
 /// fault handler never races a torn multiword store. `seq` is stored
 /// last; a reader that sees a slot's `seq` change mid-read discards it.
+/// `#[repr(C)]` because the crash dump carries the ring's raw bytes as a
+/// user stream (Brief 59 gap 5′): the layout a stream reader sees is the
+/// layout here, eight words in field order, 64 bytes a slot.
+#[repr(C)]
 struct Slot([AtomicU64; 8]);
 
 impl Slot {
@@ -63,12 +67,48 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// counted for the periodic memory line.
 static VIEWS_CUT: AtomicU64 = AtomicU64::new(0);
 
+/// The ledger clock's epoch: set by the first `record` call (through
+/// `now_us`), and only ever read by `now`, so a reader in the fault
+/// handler never initialises anything.
+static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 /// Microseconds since the first `record` call, from a monotonic clock.
 /// A `OnceLock` here is fine at XMem call sites (never in the handler,
 /// which only reads).
 fn now_us() -> u64 {
-    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// The ledger clock, if the first entry has set its epoch: `None` before
+/// that (Brief 59 gap 6). Never initialises the epoch.
+pub fn now() -> Option<u64> {
+    EPOCH.get().map(|epoch| epoch.elapsed().as_micros() as u64)
+}
+
+/// Whether the range `[address, address + size)` intersects the 2 MiB
+/// block `block` — the fault history's match (Brief 59 gap 1). A
+/// zero-size entry is a point and matches only the block containing it.
+pub fn touches_block(address: u64, size: u64, block: u64) -> bool {
+    let start = block << 21;
+    let end = start + (1 << 21);
+    if size == 0 {
+        return address >= start && address < end;
+    }
+    address < end && address.saturating_add(size) > start
+}
+
+/// The ring's raw bytes for the crash dump's ring user stream: the slots
+/// in order, eight words each, `ENTRIES * 64` bytes in all.
+pub fn ring_bytes() -> (*const u8, usize) {
+    (RING.as_ptr().cast(), (ENTRIES * 64) as usize)
+}
+
+/// The address of the entry counter, for the dump's total user stream:
+/// the dump reads it from memory as it is written, so the value in the
+/// stream is the total at dump time and tells a reader which ring slot
+/// is newest.
+pub fn total_address() -> *const u64 {
+    &NEXT as *const AtomicU64 as *const u64
 }
 
 fn thread_id() -> u64 {
@@ -184,5 +224,34 @@ mod tests {
         assert_eq!(entry.result, 0x5000);
         // A sequence far behind the window is gone, not stale.
         assert!(read(0).is_none() || total() <= ENTRIES);
+    }
+
+    #[test]
+    fn touches_block_matches_by_overlap() {
+        let block = 4u64;
+        let start = block << 21;
+        // Starts in the block.
+        assert!(touches_block(start, 0x1000, block));
+        // Starts in the previous block and spans into this one: the
+        // frontier shape the start-address match used to miss.
+        assert!(touches_block(start - 0x1000, 0x2000, block));
+        // Wholly in the previous block, or wholly in the next.
+        assert!(!touches_block(start - 0x2000, 0x1000, block));
+        assert!(!touches_block(start + (1 << 21), 0x1000, block));
+        // A size-0 entry is a point: a boundary address belongs to
+        // exactly one block's history.
+        assert!(touches_block(start, 0, block));
+        assert!(!touches_block(start, 0, block - 1));
+        assert!(touches_block(start + (1 << 21), 0, block + 1));
+        assert!(!touches_block(start + (1 << 21), 0, block));
+    }
+
+    #[test]
+    fn the_ring_stream_is_the_whole_ring() {
+        assert_eq!(std::mem::size_of::<Slot>(), 64);
+        let (at, len) = ring_bytes();
+        assert!(!at.is_null());
+        assert_eq!(len, (ENTRIES * 64) as usize);
+        assert_eq!(total_address(), &NEXT as *const AtomicU64 as *const u64);
     }
 }

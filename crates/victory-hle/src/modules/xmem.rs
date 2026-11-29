@@ -193,13 +193,18 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // A refusal is recorded at the address the title asked for (`base`),
+    // not at the null it got back, so the commit-frontier readout finds
+    // the refusal in the block it belongs to (Brief 59 gap 2). On success
+    // the address stays `at`: the host may have placed it elsewhere.
+    let recorded = if at.is_null() { base } else { at };
     victory_loader::ledger::record(
         if original_kind & MEM_COMMIT != 0 {
             victory_loader::ledger::op::COMMIT
         } else {
             victory_loader::ledger::op::RESERVE
         },
-        at as usize as u64,
+        recorded as usize as u64,
         size as u64,
         original_kind as u64,
         flags,
