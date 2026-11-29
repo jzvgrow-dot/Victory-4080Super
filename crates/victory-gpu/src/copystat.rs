@@ -149,8 +149,14 @@ pub(crate) enum C {
     /// they order).
     SyncDrained,
     SyncCacheOnly,
+    /// Brief 66 writes() split: microseconds inside `watch::writes` slow
+    /// path spent (a) waiting in `Asking::hold`, (b) on journal/notes work,
+    /// (c) in the kernel write-watch query or its guard fallback.
+    AskHoldUs,
+    AskNotesUs,
+    AskKernelUs,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 84;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1389,6 +1395,12 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "waits for the write trackers' locks per frame, all threads (number, time): {}",
         crate::watch::lock_waits(frames)
+    );
+    tracing::info!(
+        "asking split per frame (Brief 66): hold {:.2} ms, journal/notes {:.2} ms, kernel/guard {:.2} ms",
+        ms(c[C::AskHoldUs as usize]),
+        ms(c[C::AskNotesUs as usize]),
+        ms(c[C::AskKernelUs as usize]),
     );
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));

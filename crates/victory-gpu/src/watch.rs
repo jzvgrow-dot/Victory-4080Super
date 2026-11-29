@@ -1387,7 +1387,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         let held = j.notes.hold(shards_of(first, last), false);
         (next_asking(), held.range(first, last))
     };
+    #[cfg(feature = "diagnostics")]
+    let ask_began = std::time::Instant::now();
     if let Some(known) = ahead(&journal()) {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::AskNotesUs, ask_began.elapsed().as_micros() as u64);
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
@@ -1397,7 +1401,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             tally(2, 1);
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
-        return Some(fresh());
+        let answer = fresh();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::AskNotesUs, ask_began.elapsed().as_micros() as u64);
+        return Some(answer);
     }
     // Keep the direct-query shortcut under renderer port #6. The default view
     // cache can skip batched queries, but a direct unguarded query has no
@@ -1407,8 +1414,19 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
+    #[cfg(feature = "diagnostics")]
+    let hold_began = std::time::Instant::now();
     let _range = Asking::hold(first, last);
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::copystat::add(crate::copystat::C::AskHoldUs, hold_began.elapsed().as_micros() as u64);
+        crate::copystat::add(crate::copystat::C::AskNotesUs, ask_began.elapsed().as_micros() as u64 - hold_began.elapsed().as_micros() as u64);
+    }
+    #[cfg(feature = "diagnostics")]
+    let notes_began = std::time::Instant::now();
     if let Some(known) = ahead(&journal()) {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::AskNotesUs, notes_began.elapsed().as_micros() as u64);
         return Some(known);
     }
     let mut guards_asked = false;
@@ -1420,6 +1438,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         port6_count(P6_NOT_ASKED, 1);
     }
     let refused = protected || viewed;
+    #[cfg(feature = "diagnostics")]
+    let kernel_began = std::time::Instant::now();
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => {
             if !guarded {
@@ -1460,10 +1480,19 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             written?
         }
     };
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::AskKernelUs, kernel_began.elapsed().as_micros() as u64);
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
-        return Some(fresh());
+        #[cfg(feature = "diagnostics")]
+        let fresh_began = std::time::Instant::now();
+        let answer = fresh();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::AskNotesUs, fresh_began.elapsed().as_micros() as u64);
+        return Some(answer);
     }
+    #[cfg(feature = "diagnostics")]
+    let answer_began = std::time::Instant::now();
     let answer = if port_journal() {
         // Renderer port #7: shared, the range's parts held for writing (the
         // range is held too: no other asking notes any of it meanwhile).
@@ -1483,6 +1512,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         }
         (now, j.notes.range(first, last))
     };
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::AskNotesUs, answer_began.elapsed().as_micros() as u64);
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
     // between.)
