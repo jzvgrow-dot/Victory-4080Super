@@ -143,6 +143,12 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Pipeline syncs answered with the full drain, and the cache-only
+    /// ones answered with no drain at all (their classes only invalidate
+    /// caches on the console; a same-queue host list already orders what
+    /// they order).
+    SyncDrained,
+    SyncCacheOnly,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1554,6 +1560,12 @@ pub(crate) fn log(frames: f64) {
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
         barrier_test()
+    );
+    tracing::info!(
+        "  pipeline syncs, per frame: {:.0} answered with the full drain, {:.0} cache-only \
+         invalidates answered with no drain (VICTORY_SYNC_FLAGS=0 drains them all, as before)",
+        c[C::SyncDrained as usize],
+        c[C::SyncCacheOnly as usize]
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.

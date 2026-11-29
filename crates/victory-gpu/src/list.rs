@@ -1570,11 +1570,29 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _ = this;
 }
 
+/// Whether pipeline syncs are answered by their flag class (on by
+/// default; `VICTORY_SYNC_FLAGS=0`: every sync drains, as before).
+#[cfg(windows)]
+fn sync_by_flags() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_FLAGS").is_none_or(|v| v != "0"))
+}
+
+/// The pipeline-sync classes that only invalidate caches on the console
+/// (0xc280, 0xc380: the L2/L1/L0 and constant caches): they wait for
+/// nothing and order nothing a host list does not order by itself.
+#[cfg(windows)]
+fn cache_only_sync(flags: u32) -> bool {
+    matches!(flags, 0xc280 | 0xc380)
+}
+
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
 /// bottom of the pipe `(flags, control, address, size)`. The host orders
 /// nothing between dispatches by itself: what shaders wrote is waited for
 /// here as at the title's barriers (the ray-tracing structure builder has
-/// no other wait between its stages).
+/// no other wait between its stages). The classes that only invalidate
+/// caches are answered with no drain: a host list already orders its own
+/// commands, so the drain they used to get bought nothing.
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
@@ -1601,10 +1619,23 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.barriers(&[barrier]) };
+            // Every class but the cache-only ones keeps the drain: the
+            // waits, and the class paired with PFP_SYNC_ME, until its own
+            // count says otherwise.
+            let drain = !sync_by_flags() || !cache_only_sync(flags);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(
+                    if drain { crate::copystat::C::SyncDrained } else { crate::copystat::C::SyncCacheOnly },
+                    1,
+                );
+            }
+            if drain {
+                // SAFETY: the same layout; no resource named.
+                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { list.list.barriers(&[barrier]) };
+            }
         }
     }
     let _ = (this, flags, control, address, size);
