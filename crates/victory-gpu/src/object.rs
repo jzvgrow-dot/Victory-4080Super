@@ -41,7 +41,9 @@ pub fn guid_text(g: &Iid) -> String {
 
 #[repr(C)]
 pub struct Object {
-    functions: *const *const (),
+    /// The method table the title calls through (laid out as a plain
+    /// pointer); [`crate::census`] may point it at a counting twin.
+    functions: std::sync::atomic::AtomicPtr<*const ()>,
     /// Device index (bits 0-2) and bookkeeping bits; all zero.
     bits: u32,
     refs: AtomicU32,
@@ -50,9 +52,20 @@ pub struct Object {
 unsafe impl Sync for Object {}
 
 impl Object {
+    /// The table the object's calls go through now.
+    pub(crate) fn table(&self) -> *const *const () {
+        self.functions.load(Ordering::Relaxed)
+    }
+
+    /// Points the object's calls at `table` (the census's counting twin of
+    /// the one it has, which forwards every call to it).
+    pub(crate) fn set_table(&self, table: *const *const ()) {
+        self.functions.store(table.cast_mut(), Ordering::Relaxed);
+    }
+
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
-            functions: table.0.as_ptr(),
+            functions: std::sync::atomic::AtomicPtr::new(table.0.as_ptr().cast_mut()),
             bits: 0,
             refs: AtomicU32::new(0),
         }
@@ -127,7 +140,9 @@ pub(crate) fn hand_out<T>(
         // Asked only whether creation would succeed.
         return S_FALSE;
     }
-    answer(kind, iid, Some(Box::into_raw(object).cast()), out)
+    let this: This = Box::into_raw(object).cast();
+    crate::census::count(this, kind);
+    answer(kind, iid, Some(this), out)
 }
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
@@ -282,7 +297,42 @@ const KINDS: [&str; 16] = [
     "pipeline state",
 ];
 
-const MAX_SLOTS: usize = 160;
+pub(crate) const MAX_SLOTS: usize = 160;
+
+/// The name of object kind `kind` (for the census's lines).
+pub(crate) fn kind_name(kind: usize) -> &'static str {
+    KINDS.get(kind).copied().unwrap_or("?")
+}
+
+/// Each kind's table of slots that log and fail, to tell a slot we left
+/// unwritten from one we wrote (the census's lines).
+struct Missing([[*const (); MAX_SLOTS]; KINDS.len()]);
+// SAFETY: function addresses only, never written.
+unsafe impl Sync for Missing {}
+static MISSING: Missing = Missing([
+    missing_table::<0, MAX_SLOTS>(),
+    missing_table::<1, MAX_SLOTS>(),
+    missing_table::<2, MAX_SLOTS>(),
+    missing_table::<3, MAX_SLOTS>(),
+    missing_table::<4, MAX_SLOTS>(),
+    missing_table::<5, MAX_SLOTS>(),
+    missing_table::<6, MAX_SLOTS>(),
+    missing_table::<7, MAX_SLOTS>(),
+    missing_table::<8, MAX_SLOTS>(),
+    missing_table::<9, MAX_SLOTS>(),
+    missing_table::<10, MAX_SLOTS>(),
+    missing_table::<11, MAX_SLOTS>(),
+    missing_table::<12, MAX_SLOTS>(),
+    missing_table::<13, MAX_SLOTS>(),
+    missing_table::<14, MAX_SLOTS>(),
+    missing_table::<15, MAX_SLOTS>(),
+]);
+
+/// Whether `entry`, slot `slot` of a `kind` table, is one we left
+/// unwritten (it logs once and fails with `E_NOTIMPL`).
+pub(crate) fn is_missing(kind: usize, slot: usize, entry: *const ()) -> bool {
+    slot > 2 && MISSING.0.get(kind).and_then(|t| t.get(slot)).is_some_and(|&m| m == entry)
+}
 
 /// Which unwritten slots have been reported; each is logged once.
 static REPORTED: [[AtomicBool; MAX_SLOTS]; KINDS.len()] =
@@ -373,7 +423,7 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
 #[cfg(test)]
 pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
     // SAFETY: `object` is ours and its table has the slot.
-    let f = unsafe { *(*object).functions.add(offset / 8) };
+    let f = unsafe { *(*object).functions.load(Ordering::Relaxed).add(offset / 8) };
     // SAFETY: the caller names the slot's signature.
     unsafe { std::mem::transmute_copy(&f) }
 }

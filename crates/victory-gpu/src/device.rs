@@ -153,6 +153,7 @@ pub extern "system" fn create(
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    crate::census::count(device(), object::DEVICE);
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
 

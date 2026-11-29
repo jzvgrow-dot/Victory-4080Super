@@ -38,6 +38,8 @@ mod texstore;
 // clippy's -D warnings would otherwise fail the build on it.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod capture;
+/// Calls to our objects counted by kind and slot (`VICTORY_SLOT_CENSUS=1`).
+mod census;
 #[cfg(windows)]
 mod compose;
 pub mod console;
