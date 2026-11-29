@@ -18,8 +18,9 @@ use windows_sys::Win32::Foundation::{
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, ReadProcessMemory,
-    RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A,
+    MINIDUMP_EXCEPTION_INFORMATION, ReadProcessMemory, RtlLookupFunctionEntry, RtlVirtualUnwind,
+    SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -758,20 +759,18 @@ unsafe fn record_fault(info: *mut EXCEPTION_POINTERS) {
     FAULT_BUSY.store(false, Ordering::Release);
 }
 
-/// `MINIDUMP_EXCEPTION_INFORMATION` (dbghelp.h layout).
-#[repr(C)]
-struct MinidumpExceptionInformation {
-    thread_id: u32,
-    exception_pointers: *mut EXCEPTION_POINTERS,
-    client_pointers: i32,
-}
+// The exception record handed to `MiniDumpWriteDump` is the windows-sys
+// `MINIDUMP_EXCEPTION_INFORMATION`: dbghelp packs the struct at 4, so the
+// exception pointer sits at offset 4 and the whole record is 16 bytes.
+// The hand-rolled copy this replaces was unpacked (pointer at offset 8,
+// 24 bytes), which put a garbled pointer in every dump written with it.
 
 type MiniDumpWriteDumpFn = unsafe extern "system" fn(
     windows_sys::Win32::Foundation::HANDLE,
     u32,
     windows_sys::Win32::Foundation::HANDLE,
     u32,
-    *const MinidumpExceptionInformation,
+    *const MINIDUMP_EXCEPTION_INFORMATION,
     *const std::ffi::c_void,
     *const std::ffi::c_void,
 ) -> i32;
@@ -819,11 +818,11 @@ unsafe fn fault_dump(info: *mut EXCEPTION_POINTERS, n: u64) -> bool {
         (module, write_dump)
     };
     let _ = module;
-    let exception = MinidumpExceptionInformation {
+    let exception = MINIDUMP_EXCEPTION_INFORMATION {
         // SAFETY: plain query of the faulting thread.
-        thread_id: unsafe { GetCurrentThreadId() },
-        exception_pointers: info,
-        client_pointers: 0,
+        ThreadId: unsafe { GetCurrentThreadId() },
+        ExceptionPointers: info,
+        ClientPointers: 0,
     };
     // MiniDumpWithProcessThreadData | MiniDumpWithFullMemoryInfo |
     // MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory.
@@ -1441,6 +1440,26 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
+
+    /// The layout dbghelp expects of the exception record: packed at 4,
+    /// the pointer at offset 4, 16 bytes in all. The hand-rolled struct
+    /// this pins against had the pointer at 8 and was 24 bytes.
+    #[test]
+    fn minidump_exception_information_matches_dbghelp_layout() {
+        assert_eq!(std::mem::size_of::<MINIDUMP_EXCEPTION_INFORMATION>(), 16);
+        assert_eq!(
+            std::mem::offset_of!(MINIDUMP_EXCEPTION_INFORMATION, ThreadId),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(MINIDUMP_EXCEPTION_INFORMATION, ExceptionPointers),
+            4
+        );
+        assert_eq!(
+            std::mem::offset_of!(MINIDUMP_EXCEPTION_INFORMATION, ClientPointers),
+            12
+        );
+    }
 
     /// What [`capture_frames`] saw: our [`unwind`], then the system's walk.
     type Captured = (Vec<u64>, Vec<usize>);
