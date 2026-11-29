@@ -581,6 +581,10 @@ struct Lanes {
     /// when that line last printed.
     short_held: u64,
     short_told: Option<std::time::Instant>,
+    /// BCPack refusals since the last info line about them (requests,
+    /// destination bytes), and when that line last printed.
+    bcpack_refused_held: (u64, u64),
+    bcpack_told: Option<std::time::Instant>,
     since: Option<std::time::Instant>,
 }
 
@@ -641,6 +645,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     bcpack: Default::default(),
                     short_held: 0,
                     short_told: None,
+                    bcpack_refused_held: (0, 0),
+                    bcpack_told: None,
                     since: None,
                 }),
                 work: Condvar::new(),
@@ -871,6 +877,8 @@ impl Lanes {
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             let memory_sources = MEMORY_SOURCES.swap(0, Ordering::Relaxed);
             let memory_source_short = MEMORY_SOURCE_SHORT.swap(0, Ordering::Relaxed);
+            let bcpack_refused = BCPACK_REFUSED.swap(0, Ordering::Relaxed);
+            let bcpack_refused_bytes = BCPACK_REFUSED_BYTES.swap(0, Ordering::Relaxed);
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
@@ -881,6 +889,8 @@ impl Lanes {
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 memory_sources,
                 memory_source_short,
+                bcpack_refused,
+                bcpack_refused_mb = bcpack_refused_bytes / 1_000_000,
                 waiting,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
@@ -890,6 +900,15 @@ impl Lanes {
                 tracing::info!(
                     "dstorage: {} memory-source reads came up short (the unread pages were zero-filled)",
                     std::mem::take(&mut self.short_held)
+                );
+            }
+            self.bcpack_refused_held.0 += bcpack_refused;
+            self.bcpack_refused_held.1 += bcpack_refused_bytes;
+            if bcpack_refused > 0 && info_due(&mut self.bcpack_told, std::time::Instant::now()) {
+                let (n, bytes) = std::mem::take(&mut self.bcpack_refused_held);
+                tracing::info!(
+                    "dstorage: {n} BCPack requests refused in the last minute ({} MB of destinations left unfilled); no valid VICTORY_BCPACK_TABLES (the first warning says why)",
+                    bytes / 1_000_000
                 );
             }
             self.done = Default::default();
@@ -1479,7 +1498,23 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    let tables = if bc != 0 {
+        match bcpack_tables() {
+            Ok(tables) => Some(tables),
+            Err(hr) => {
+                // Counted here, not in `bcpack_tables` (Spec B1): the
+                // refusal repeats per request while that function's
+                // initialisation runs once, and only this site knows the
+                // destination size left unfilled.
+                BCPACK_REFUSED.fetch_add(1, Ordering::Relaxed);
+                BCPACK_REFUSED_BYTES
+                    .fetch_add(request.destination_size as u64, Ordering::Relaxed);
+                return Err(hr);
+            }
+        }
+    } else {
+        None
+    };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
@@ -1759,6 +1794,12 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
+
+/// BCPack requests refused for want of valid tables, and the destination
+/// bytes they would have filled (Brief 59 Spec B1): counted at the
+/// refusal site in `execute`, swapped into the debug summary every 5 s.
+static BCPACK_REFUSED: AtomicU64 = AtomicU64::new(0);
+static BCPACK_REFUSED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;
@@ -2466,6 +2507,8 @@ mod tests {
             bcpack: Default::default(),
             short_held: 0,
             short_told: None,
+            bcpack_refused_held: (0, 0),
+            bcpack_told: None,
             since: None,
         }
     }
