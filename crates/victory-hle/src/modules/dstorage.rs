@@ -872,7 +872,7 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
-    /// Counts a finished request; every 5 s a debug line sums them up.
+    /// Counts a finished request; every 5 s an info line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
@@ -891,7 +891,7 @@ impl Lanes {
             let memory_source_short = MEMORY_SOURCE_SHORT.swap(0, Ordering::Relaxed);
             let bcpack_refused = BCPACK_REFUSED.swap(0, Ordering::Relaxed);
             let bcpack_refused_bytes = BCPACK_REFUSED_BYTES.swap(0, Ordering::Relaxed);
-            tracing::debug!(
+            tracing::info!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
