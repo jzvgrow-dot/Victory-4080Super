@@ -8,9 +8,21 @@
 //! counts the call and jumps to the same slot of the original table, whose
 //! address the twin keeps just before its entries. Arguments pass as they
 //! are (only the scratch register `rax` is used, as in
-//! `replay::hook::noted`), so no method's signature needs knowing, and the
-//! title's return address is the method's own: a method that looks at its
-//! caller sees the title.
+//! `replay::hook::noted`), and the title's return address is the method's
+//! own: a method that looks at its caller sees the title.
+//!
+//! One thing about a call does need knowing: where `this` sits. Almost
+//! every method takes it in the first register — but a method returning a
+//! value too big for a register (on x64, anything but 1, 2, 4 or 8 bytes)
+//! is called with a hidden first argument pointing at the caller's buffer
+//! for the value, and `this` moves to the second register. A trampoline
+//! that reads the table through the first register then reads the buffer
+//! as if it were the object and faults on its contents — that is how the
+//! census first crashed a run, two seconds in, at the device's
+//! `GetCustomHeapProperties`. So those slots ([`SRET_SLOTS`]) get a twin
+//! entry of the second shape, which reads the table through the second
+//! register instead. Both shapes leave every argument register and the
+//! stack exactly as the title set them.
 //!
 //! Off by default: then nothing is twinned and nothing is counted. On, each
 //! call costs a locked increment, contended between the title's recording
@@ -39,7 +51,8 @@ pub(crate) fn calls(kind: usize, slot: usize) -> u64 {
 }
 
 /// A counted call to slot `AT % SLOTS` of a `AT / SLOTS` object: counts it
-/// and goes on to the same slot of the table the twin stands for.
+/// and goes on to the same slot of the table the twin stands for. `this`
+/// is the call's first argument, in the first register.
 #[unsafe(naked)]
 unsafe extern "system" fn counted<const AT: usize>() {
     core::arch::naked_asm!(
@@ -55,10 +68,62 @@ unsafe extern "system" fn counted<const AT: usize>() {
     )
 }
 
-/// One kind's trampolines, slot by slot.
+/// The same counted call for a method that returns a value too big for a
+/// register: the caller passes a hidden first argument pointing at its
+/// buffer for the value, so `this` is the second argument, in the second
+/// register. The first register (the buffer) passes untouched, as does
+/// everything else; the method writes the value through it and hands the
+/// buffer's address back, exactly as if no twin stood in between.
+#[unsafe(naked)]
+unsafe extern "system" fn counted_sret<const AT: usize>() {
+    core::arch::naked_asm!(
+        "lock inc qword ptr [rip + {counts} + {at} * 8]",
+        // The object's table (the twin's entries), then the original table
+        // the twin keeps before them, then its entry for this slot.
+        "mov rax, qword ptr [rdx]",
+        "mov rax, qword ptr [rax - 8]",
+        "jmp qword ptr [rax + {slot} * 8]",
+        counts = sym COUNTS,
+        at = const AT,
+        slot = const AT % SLOTS,
+    )
+}
+
+/// The slots, per kind, whose method returns a value too big for a
+/// register and is therefore called with the hidden buffer argument (see
+/// [`counted_sret`]). Read off the tables themselves: these are exactly
+/// the slots whose method is written in that shape — a hidden `out` for
+/// the value first, `this` second, the buffer handed back. In this tree
+/// that is only the device's three size queries: the two allocation infos
+/// (16 bytes each) and the custom heap properties (20 bytes). Every other
+/// method of every table takes `this` first — the description getters
+/// included, which these interfaces shape as (this, out) calls — and the
+/// register-sized value returns (handles, `LUID`, counts) are ordinary
+/// first-argument calls too. A method added in the hidden-argument shape
+/// must be added here as well, or its first counted call faults.
+const SRET_SLOTS: [&[usize]; KINDS] = [
+    &[25, 26, 108], // device: 0xc8, 0xd0, 0x360
+    &[],            // DXGI device
+    &[],            // adapter
+    &[],            // factory
+    &[],            // output
+    &[],            // heap
+    &[],            // resource
+    &[],            // fence
+    &[],            // command queue
+    &[],            // command allocator
+    &[],            // command list
+    &[],            // descriptor heap
+    &[],            // root signature
+    &[],            // query heap
+    &[],            // command signature
+    &[],            // pipeline state
+];
+
+/// One kind's trampolines of one shape, slot by slot.
 macro_rules! trampolines {
-    ($kind:literal) => {
-        trampolines!(@ $kind;
+    ($shape:ident; $kind:literal) => {
+        trampolines!(@ $shape; $kind;
             0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
             32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60
             61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89
@@ -67,8 +132,8 @@ macro_rules! trampolines {
             136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157
             158 159)
     };
-    (@ $kind:literal; $($slot:literal)*) => {
-        [$(counted::<{ $kind * SLOTS + $slot }> as *const ()),*]
+    (@ $shape:ident; $kind:literal; $($slot:literal)*) => {
+        [$($shape::<{ $kind * SLOTS + $slot }> as *const ()),*]
     };
 }
 
@@ -77,23 +142,53 @@ struct Trampolines([[*const (); SLOTS]; KINDS]);
 unsafe impl Sync for Trampolines {}
 
 static TRAMPOLINES: Trampolines = Trampolines([
-    trampolines!(0),
-    trampolines!(1),
-    trampolines!(2),
-    trampolines!(3),
-    trampolines!(4),
-    trampolines!(5),
-    trampolines!(6),
-    trampolines!(7),
-    trampolines!(8),
-    trampolines!(9),
-    trampolines!(10),
-    trampolines!(11),
-    trampolines!(12),
-    trampolines!(13),
-    trampolines!(14),
-    trampolines!(15),
+    trampolines!(counted; 0),
+    trampolines!(counted; 1),
+    trampolines!(counted; 2),
+    trampolines!(counted; 3),
+    trampolines!(counted; 4),
+    trampolines!(counted; 5),
+    trampolines!(counted; 6),
+    trampolines!(counted; 7),
+    trampolines!(counted; 8),
+    trampolines!(counted; 9),
+    trampolines!(counted; 10),
+    trampolines!(counted; 11),
+    trampolines!(counted; 12),
+    trampolines!(counted; 13),
+    trampolines!(counted; 14),
+    trampolines!(counted; 15),
 ]);
+
+/// The hidden-argument shape's trampolines, for [`SRET_SLOTS`].
+static TRAMPOLINES_SRET: Trampolines = Trampolines([
+    trampolines!(counted_sret; 0),
+    trampolines!(counted_sret; 1),
+    trampolines!(counted_sret; 2),
+    trampolines!(counted_sret; 3),
+    trampolines!(counted_sret; 4),
+    trampolines!(counted_sret; 5),
+    trampolines!(counted_sret; 6),
+    trampolines!(counted_sret; 7),
+    trampolines!(counted_sret; 8),
+    trampolines!(counted_sret; 9),
+    trampolines!(counted_sret; 10),
+    trampolines!(counted_sret; 11),
+    trampolines!(counted_sret; 12),
+    trampolines!(counted_sret; 13),
+    trampolines!(counted_sret; 14),
+    trampolines!(counted_sret; 15),
+]);
+
+/// A kind's twin entries: the ordinary trampolines, with the
+/// hidden-argument slots ([`SRET_SLOTS`]) swapped for their shape.
+fn twin_table(kind: usize) -> [*const (); SLOTS] {
+    let mut table = TRAMPOLINES.0[kind];
+    for &slot in SRET_SLOTS[kind] {
+        table[slot] = TRAMPOLINES_SRET.0[kind][slot];
+    }
+    table
+}
 
 /// A counting twin of one table: the original's address, then the entries
 /// objects call through. Never freed: an object may use it while it dies.
@@ -122,7 +217,7 @@ pub(crate) fn count(this: This, kind: usize) {
         let twin = *twins.entry((original as usize, kind)).or_insert_with(|| {
             let twin: &'static Twin = Box::leak(Box::new(Twin {
                 original,
-                table: TRAMPOLINES.0[kind],
+                table: twin_table(kind),
             }));
             twin.table.as_ptr() as usize
         });
@@ -295,5 +390,63 @@ mod tests {
         assert_eq!(f(this, 1, 2, 3, 4, 5), 30);
         assert_eq!(f(this, 10, 0, 0, 0, 0), 20);
         assert_eq!(calls(13, 5) - before, 2);
+    }
+
+    #[test]
+    fn only_the_hidden_argument_slots_get_the_second_shape() {
+        for kind in 0..KINDS {
+            let twin = twin_table(kind);
+            for slot in 0..SLOTS {
+                let want = if SRET_SLOTS[kind].contains(&slot) {
+                    TRAMPOLINES_SRET.0[kind][slot]
+                } else {
+                    TRAMPOLINES.0[kind][slot]
+                };
+                assert_eq!(twin[slot], want, "kind {kind} slot {slot}");
+            }
+        }
+        // The enumeration itself: the device's three size queries, nothing
+        // else, in no other kind.
+        assert!(matches!(SRET_SLOTS[0], [25, 26, 108]));
+        assert!(SRET_SLOTS[1..].iter().all(|slots| slots.is_empty()));
+    }
+
+    /// A method in the hidden-argument shape: the value (three words, too
+    /// big for a register) goes through the first argument, `this` is the
+    /// second, and the buffer's address is handed back.
+    extern "system" fn big_value(out: *mut [u64; 3], this: This, a: u64) -> *mut [u64; 3] {
+        // SAFETY: the caller passes room for three words.
+        unsafe { out.write([a, this as u64, a + 1]) };
+        out
+    }
+
+    #[test]
+    fn a_twinned_hidden_argument_call_is_counted_and_reaches_the_method() {
+        // A table whose slot 25 (a device size query's slot) is `big_value`,
+        // and an object on it, twinned the way `count` twins the device.
+        static OWN: Table<160> = {
+            let mut f = [std::ptr::null(); 160];
+            f[25] = big_value as *const ();
+            Table(f)
+        };
+        let object: &'static Object = Box::leak(Box::new(Object::new(&OWN)));
+        let this: This = object;
+        let twin: &'static Twin = Box::leak(Box::new(Twin {
+            original: object.table(),
+            table: twin_table(0),
+        }));
+        object.set_table(twin.table.as_ptr());
+        let before = calls(0, 25);
+        // SAFETY: slot 25 of the twin forwards to `big_value`'s signature.
+        let f: extern "system" fn(*mut [u64; 3], This, u64) -> *mut [u64; 3] =
+            unsafe { std::mem::transmute(*object.table().add(25)) };
+        // The buffer starts full of the kind of garbage a stack buffer
+        // holds — the first shape's trampoline would read it as the
+        // object's table and fault on the word before it.
+        let mut buffer = [0x3000_0005_0_u64; 3];
+        let back = f(&mut buffer, this, 7);
+        assert_eq!(back, &raw mut buffer);
+        assert_eq!(buffer, [7, this as u64, 8]);
+        assert_eq!(calls(0, 25) - before, 1);
     }
 }
