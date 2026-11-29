@@ -134,6 +134,64 @@ pub(crate) fn count(this: This, kind: usize) {
     }
 }
 
+/// The ray-tracing path's dispatches by pipeline (Brief 70's census): by
+/// (the pipeline's first shader hash, its class), how many were asked for
+/// and how many ran. Classes: `builder` (one of the structure builder's),
+/// `reads by address` (walks or reads title memory by raw address: the
+/// traversal programs), and the left-out ones by the reason they were left
+/// out. Diagnostics builds only, with the slot census on.
+static RT: Mutex<BTreeMap<(String, &'static str), [u64; 2]>> = Mutex::new(BTreeMap::new());
+
+/// Counts one dispatch or draw of the ray-tracing path: `ran` whether it
+/// went to the card.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn rt(hash: Option<String>, class: &'static str, ran: bool) {
+    if !on() {
+        return;
+    }
+    let mut rt = RT.lock().unwrap_or_else(|e| e.into_inner());
+    let e = rt.entry((hash.unwrap_or_else(|| "?".into()), class)).or_default();
+    e[0] += 1;
+    if ran {
+        e[1] += 1;
+    }
+}
+
+/// The class of a dropped pipeline's reason, if it is the ray-tracing
+/// path's (the reasons `pipeline::note_drop` and `draw.rs` give).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn rt_class_of(why: &str) -> Option<&'static str> {
+    if why.contains("structure builder") {
+        Some("builder")
+    } else if why.contains("shades ray-tracing hits") {
+        Some("resolve, left out")
+    } else if why.contains("ray activation") {
+        Some("activate rays, left out")
+    } else {
+        None
+    }
+}
+
+/// One line per class, pipelines busiest first, cumulative.
+fn rt_report() {
+    let rt = RT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut by: BTreeMap<&'static str, Vec<(&String, [u64; 2])>> = BTreeMap::new();
+    for ((hash, class), n) in rt.iter() {
+        by.entry(class).or_default().push((hash, *n));
+    }
+    for (class, mut list) in by {
+        list.sort_by_key(|(_, n)| std::cmp::Reverse(n[0]));
+        let asked: u64 = list.iter().map(|(_, n)| n[0]).sum();
+        let ran: u64 = list.iter().map(|(_, n)| n[1]).sum();
+        let each: Vec<String> = list.iter().take(64).map(|(h, n)| format!("{h} {}/{}", n[1], n[0])).collect();
+        tracing::info!(
+            "rt census, {class}: {} pipelines, {ran} of {asked} dispatches ran so far; by first shader hash, ran/asked, busiest first: {}",
+            list.len(),
+            each.join(", ")
+        );
+    }
+}
+
 /// Every minute, the counts so far (since the start: the last lines of a
 /// run are its totals), one line per kind with calls.
 fn start_reporting() {
@@ -195,6 +253,7 @@ pub(crate) fn report() {
         );
     }
     crate::list::wait_shapes_line();
+    rt_report();
 }
 
 #[cfg(test)]

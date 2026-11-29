@@ -541,6 +541,28 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
 
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// The first shader hash of the pipeline whose drop is being noted, for
+    /// the census ([`note_why`] has only the reason).
+    static NOTED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The first shader hash of `this`, for the census.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn first_hash(this: This) -> Option<String> {
+    (!this.is_null()).then(|| pipeline(this).shaders.first().map(|s| s.hash.clone())).flatten()
+}
+
+/// [`note_why`] for a drop of `this`, with its hash for the census.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_why_of(this: This, why: String) {
+    if crate::census::on() {
+        NOTED.with(|n| *n.borrow_mut() = first_hash(this));
+    }
+    note_why(why);
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -554,7 +576,7 @@ pub(crate) fn note_drop(this: This) {
             .or_else(|| make::missing(&p.host))
     };
     if let Some(why) = why {
-        note_why(why);
+        note_why_of(this, why);
     }
 }
 
@@ -649,6 +671,9 @@ pub(crate) fn note_indirect_prepare(
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why(why: String) {
     crate::capture::op(0, || format!("DROPPED {why}"));
+    if let Some(class) = crate::census::rt_class_of(&why) {
+        crate::census::rt(NOTED.with(|n| n.take()), class, false);
+    }
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }

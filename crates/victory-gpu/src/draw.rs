@@ -1921,11 +1921,19 @@ impl State {
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
-                let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
+                let builder = crate::pipeline::is_builder(self.pipeline as This);
+                let use_ = if builder || writes && t.stores_by_address {
                     crate::memory::Use::Builds { back: writes }
                 } else {
                     crate::memory::Use::Reads
                 };
+                // The census of the ray-tracing path (Brief 70): a dispatch
+                // or draw that uses title memory by address is prepared.
+                #[cfg(feature = "diagnostics")]
+                if crate::census::on() {
+                    let class = if builder { "builder" } else { "reads by address" };
+                    crate::census::rt(crate::pipeline::first_hash(self.pipeline as This), class, true);
+                }
                 let Some(ready) = self.memory_ready(list, t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return prepare_failed!(self, ShaderMemoryViews);
@@ -3422,7 +3430,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
-                crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
+                crate::pipeline::note_why_of(self.pipeline as This, "a stage of the ray-tracing structure builder, which is off".to_owned());
                 self.list_dropped_roots([x, y, z]);
             }
             return;
