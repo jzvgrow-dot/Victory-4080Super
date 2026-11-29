@@ -2192,11 +2192,86 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
+/// The memory-value waits 0x238/0x240 (0x248/0x250 in newer lists):
+/// `(address, comparison, reference)` as the title's calls were read.
+/// `fifth` is the word where a fifth argument would be (the caller's stack,
+/// past the four register arguments): read only for [`wait_probe`], which
+/// tells whether the title passes one there (a mask, Brief 69).
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64, fifth: u64) {
+    wait_probe(false, comparison, reference, fifth);
     wait_for(this, address, comparison, reference, false);
 }
-extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64, fifth: u64) {
+    wait_probe(true, comparison, reference, fifth);
     wait_for(this, address, comparison, reference, true);
+}
+
+/// What the title's memory-value waits look like, with the slot census on
+/// (`VICTORY_SLOT_CENSUS=1`, Brief 69): by width, how many waits had each
+/// comparison (1..=8, the D3D12 comparison functions, else "other"), how
+/// many 32-bit waits had a non-zero high half in `reference`, and the
+/// values seen where a fifth argument would be. It decides whether the
+/// waits are read right: comparisons outside 1..=8 mean the arguments are
+/// in another order (and `holds_for` answers met for them); a fifth word
+/// with a few repeated values (all ones, bit masks) means the title passes
+/// a mask we drop; one that looks like whatever the caller's stack held
+/// means it passes none.
+#[derive(Default)]
+struct WaitShapes {
+    comparisons: [[u64; 10]; 2],
+    high_reference: u64,
+    /// `(width, value, count)`, the first distinct values.
+    fifth: Vec<(bool, u64, u64)>,
+    fifth_others: [u64; 2],
+}
+
+static WAIT_SHAPES: std::sync::Mutex<Option<WaitShapes>> = std::sync::Mutex::new(None);
+
+fn wait_probe(wide: bool, comparison: u32, reference: u64, fifth: u64) {
+    if !crate::census::on() {
+        return;
+    }
+    let mut shapes = WAIT_SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+    let shapes = shapes.get_or_insert_with(Default::default);
+    let w = usize::from(wide);
+    shapes.comparisons[w][(comparison as usize).min(9)] += 1;
+    if !wide && reference >> 32 != 0 {
+        shapes.high_reference += 1;
+    }
+    if let Some(seen) = shapes.fifth.iter_mut().find(|(wd, v, _)| *wd == wide && *v == fifth) {
+        seen.2 += 1;
+    } else if shapes.fifth.iter().filter(|(wd, _, _)| *wd == wide).count() < 16 {
+        shapes.fifth.push((wide, fifth, 1));
+    } else {
+        shapes.fifth_others[w] += 1;
+    }
+}
+
+/// The waits' shapes so far, for the census's minute lines.
+pub(crate) fn wait_shapes_line() {
+    let shapes = WAIT_SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(shapes) = shapes.as_ref() else {
+        return;
+    };
+    for (w, name) in [(0, "32-bit"), (1, "64-bit")] {
+        let total: u64 = shapes.comparisons[w].iter().sum();
+        if total == 0 {
+            continue;
+        }
+        let c = &shapes.comparisons[w];
+        let mut fifth: Vec<&(bool, u64, u64)> = shapes.fifth.iter().filter(|(wd, _, _)| usize::from(*wd) == w).collect();
+        fifth.sort_by_key(|(_, _, n)| std::cmp::Reverse(*n));
+        let fifth: Vec<String> = fifth.iter().map(|(_, v, n)| format!("{v:#x}x{n}")).collect();
+        tracing::info!(
+            "wait census, {name} memory-value waits: {total}; comparisons 1..8 {:?}, 0 {}, other {}; reference high half non-zero {}; fifth argument word {} (+{} waits with other values)",
+            &c[1..9],
+            c[0],
+            c[9],
+            if w == 0 { shapes.high_reference } else { 0 },
+            fifth.join(", "),
+            shapes.fifth_others[w]
+        );
+    }
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and

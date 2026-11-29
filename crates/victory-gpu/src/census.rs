@@ -194,6 +194,7 @@ pub(crate) fn report() {
             listed.join(", ")
         );
     }
+    crate::list::wait_shapes_line();
 }
 
 #[cfg(test)]
