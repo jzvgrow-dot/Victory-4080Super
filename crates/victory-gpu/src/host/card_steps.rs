@@ -666,10 +666,26 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     })
 }
 
+/// Whether a step may read title memory that is in place
+/// (`VICTORY_CARD_STEPS_IN_PLACE=1`; off by default): renderer port 1 puts
+/// the title's graphics memory in place (no host copy), so every fill read
+/// under the flights' declared writes there was refused and waited for
+/// them (run 25: 48.7 ms a frame, "no host copy holds all of it"). In place
+/// the flights write title memory itself, and the buffer over it is shaped
+/// as a copy (`Shadow::placed`: views, offsets, and no refresh or landing
+/// to do), so a copy out of it on the card, behind the flights on the
+/// queue, reads what the CPU would have read after the wait. Reads only:
+/// a copy into memory in place is still refused.
+fn in_place_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_IN_PLACE").is_some_and(|v| v == "1"))
+}
+
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
-/// one shaders would be given.
-fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+/// one shaders would be given. `read`: the step reads it (a copy's source,
+/// a fill), which memory in place may serve ([`in_place_reads`]).
+fn holder(writers: &[Writer], from: usize, to: usize, read: bool) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
     for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
         match (&w.shadow, found) {
@@ -683,8 +699,15 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
+    if (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
+    }
+    if shadow.in_place() && !(read && in_place_reads()) {
+        return Err(if read {
+            "it is title memory in place (VICTORY_CARD_STEPS_IN_PLACE=1 reads it on the card)"
+        } else {
+            "it is title memory in place, written"
+        });
     }
     Ok(shadow)
 }
@@ -1179,7 +1202,7 @@ impl Host {
             let from = match held.get(&(read_src, len)) {
                 Some(from) => from.clone(),
                 None => {
-                    let from = holder(&writers, read_src, read_src + len)?;
+                    let from = holder(&writers, read_src, read_src + len, true)?;
                     held.insert((read_src, len), from.clone());
                     from
                 }
@@ -1207,7 +1230,7 @@ impl Host {
             };
             let to = match does[i] {
                 Does::Copy { .. } => {
-                    let to = holder(&writers, dst, dst + len)?;
+                    let to = holder(&writers, dst, dst + len, false)?;
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
@@ -2027,7 +2050,7 @@ mod tests {
     #[test]
     fn what_no_host_copy_holds_is_refused() {
         let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
-        assert!(holder(&writers, 104, 120).is_err());
+        assert!(holder(&writers, 104, 120, true).is_err());
     }
 
     /// Reads are all before writes, between two buffers and within one, and
