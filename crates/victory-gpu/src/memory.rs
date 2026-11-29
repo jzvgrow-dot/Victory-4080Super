@@ -1277,6 +1277,13 @@ mod trace {
         /// By structure, what its size was when last seen to change.
         sizes: HashMap<u64, (u64, u64)>,
         said: u32,
+        /// Since the start, uncapped (the lines stop at 6,000): sizes
+        /// asked, sizes that landed, copies, and copies of a structure
+        /// whose size had not landed before the copy's frame (Brief 70's
+        /// size-race detector: such a copy sized its destination from what
+        /// the slot held before); the frame of the last totals line.
+        totals: [u64; 4],
+        told: u64,
     }
 
     fn on() -> bool {
@@ -1308,6 +1315,7 @@ mod trace {
                 let now = value(at);
                 if now != was {
                     self.sizes.insert(structure, (now, frame));
+                    self.totals[1] += 1;
                     gone.push(i);
                     self.say(format!("frame {frame}: size of {structure:#x} at {at:#x} asked in {then}: {was:#x} -> {now:#x}"));
                 } else if frame > then + 60 {
@@ -1317,6 +1325,18 @@ mod trace {
             }
             for i in gone.into_iter().rev() {
                 self.asked.swap_remove(i);
+            }
+            if frame >= self.told + 600 {
+                self.told = frame;
+                let [asks, landed, copies, stale] = self.totals;
+                tracing::info!(
+                    frame,
+                    asks,
+                    landed,
+                    copies,
+                    stale,
+                    "bvh trace totals since the start: sizes asked and landed, structure copies, and copies whose size had not landed before their frame (stale)"
+                );
             }
         }
 
@@ -1343,6 +1363,9 @@ mod trace {
             {
                 let structure = u64::from(lo) | u64::from(hi) << 32;
                 let was = value(at);
+                if mode == 1 {
+                    self.totals[0] += 1;
+                }
                 self.say(format!("frame {frame} list {list:x}: asks mode {mode} of {structure:#x} to {at:#x}, there {was:#x}"));
                 if mode == 1 {
                     self.asked.push((frame, at, structure, was));
@@ -1352,6 +1375,10 @@ mod trace {
                 && [from, to].iter().all(|&a| a >= 1 << 32 && crate::shadow::in_buffer(a, 1).is_none())
             {
                 let known = self.sizes.get(&from).copied();
+                self.totals[2] += 1;
+                if known.is_none_or(|(_, landed)| landed >= frame) {
+                    self.totals[3] += 1;
+                }
                 self.say(format!("frame {frame} list {list:x}: copies {from:#x} to {to:#x} constants {:x?}, its size was {known:x?}", &constants[..constants.len().min(4)]));
             }
         }
