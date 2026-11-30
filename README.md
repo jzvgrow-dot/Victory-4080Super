@@ -1,6 +1,6 @@
 # Victory-4080Super
 
-A fork of [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) tuned for NVIDIA RTX cards — targeting a stable 30 FPS on an RTX 4080 Super (Ryzen 9 9950X, 32 GB DDR5).
+A fork of [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) aiming to be the one repo for both AMD and NVIDIA cards — developed and measured on an RTX 4080 Super (Ryzen 9 9950X, 32 GB DDR5), targeting a stable 30 FPS on that rig. The AMD side is a carry and compatibility aim: there is no AMD hardware in the test rig, and no AMD performance is claimed anywhere in this README — every number below was measured on the NVIDIA machine.
 
 It follows Vice-Tay's `main` up to `2776268` (Nov 27, 2026) and adds the optimizations below. License: GPL-3.0.
 
@@ -37,6 +37,42 @@ two crash families in parked/menu sessions have been identified from minidumps �
 a null write and a breakpoint, both inside generated image code; their signatures
 are pinned and fixes are in progress. The long-standing intermittent fault known
 here as Family A remains latent and is **not** claimed fixed.
+
+**Nov 29 — the Series X frame, decomposed.** Three owner-played sessions on
+build `10155c19` (full detail in [RESULTS.md](RESULTS.md)): default
+configuration settled at 3–4 rendered FPS in-world; the Tier 0 configuration
+(skip-pipeline hashes, texture staging and card-buffer tuning) settled at a
+mean of 4.34 FPS; the FPS build — three submit-path fixes (protect-outside-lock,
+fault spin, refresh memo), each behind a default-off switch — settled at
+~6–7 FPS. The frame is host-CPU-bound, not GPU-bound: the card sat idle
+60.8 ms per frame while the host spent 95.1 ms in the command lists' steps,
+60.0 ms preparing copies, 32.0 ms on copy-back and 21.6 ms on write-watch
+asking, with the guard lock held 220.90 ms across 1,106 holds in the Tier 0
+session. Private memory in these sessions read ~31–32 GiB, over this fork's
+16 GB target cap; which counter that cap is judged against is still an open
+decision, so the readings are reported as measured, not as a verdict.
+
+**BCPack refusals — the disco-speckle defect, first step landed.** This tree
+refuses BCPack decode requests it cannot serve from a local tables file, and
+the unfilled destinations get sampled as whatever texture was expected —
+visible in-game as multicoloured speckle on skin and sleeves. In the Nov 29
+FPS-build session the refusal counter summed to 12,694 refused requests and
+377 MB of destination left unfilled, with 0 filled. The first step landed
+Nov 30: `VICTORY_BCPACK_FILL` (default off) writes per-format neutral blocks
+into refused destinations instead of leaving stale data in place. Real decode
+— from the local tables file named by `VICTORY_BCPACK_TABLES`, kept outside
+this checkout per the asset policy — is the follow-up.
+
+**Nov 30 — instruments landed, no frame-rate claim attached.** Landed on
+`main` with CI fully green: the Brief 73 DirectStorage occupancy stamp, the
+Brief 82 PrepWrites gather and noting-CPU counter, the Brief 80 Step 0 split
+of the copy-back counter by charge site (relay land / settle / settle stale),
+and a texture-spare cap under local VRAM budget pressure
+(`VICTORY_HEADROOM_SPARES`, default off, arrived as PR #1). These are
+measurement and enablement steps: the pipeline machinery the next A/Bs
+exercise (thin recording, joined submission parts, the port guard, the relay
+copy-back lane) is already in this tree — what has been missing is the
+measured on/off comparisons, and those are the current queue (Briefs 80–83).
 
 The open problem is streaming coherence, not frame rate: in streaming moments the world can be absent around the camera and the 1% low falls to single digits, and the title's memory grows unbounded (23.2 GiB private, 46.5 GiB commit at session end) toward the machine's commit ceiling. The wait is now located: ~91% of it elapses before a texture's bytes land, so the queue works the landing path — the title's submission cadence and the DirectStorage delivery underneath it. The title-memory budget waits on a measured curve from the dispatch-layer accounting.
 
@@ -99,14 +135,19 @@ tracing is not claimed finished.
 
 One merge at a time, each A/B-measured on the 4080 Super before the next lands:
 
-1. Texture delivery: the DirectStorage queue wait (seconds per request against
-   ~80 ms of service) — located by measurement — and the per-frame asking cost
-   in the title-memory watch, whose split is still being pinned down.
-2. Ray tracing: finish the size-race measurement, then switch the resolve and
-   ray-activation consumers on behind the builder that already runs.
-3. The two pinned crash families in generated image code (null write,
-   breakpoint), then the descriptor-heap rework and the remaining submit-path
-   cuts from the queue.
+1. The D1a′/D1b′ patched-counter runs: settle whether the BVH builder's
+   size-wait actually removes late copies (the original D1a/D1b gate measured
+   a broken counter — of the copies it called stale, the genuinely late ones
+   were 1 and 0). The verdict gates the ray-tracing consumers behind the
+   builder that already runs.
+2. BCPack real decode from the local tables file; the refusal fill above is
+   the stopgap, not the fix.
+3. The Brief 80–82 enablement A/Bs against the decomposed frame: copy-back
+   offload and the relay lane (counter split landed), thin recording with
+   joined submission parts, and the port guard for the asking/journal cost.
+4. F1 settings-menu parity (Brief 83), then the two pinned crash families in
+   generated image code (null write, breakpoint) and the remaining
+   submit-path cuts from the queue.
 
 ## Credits
 
