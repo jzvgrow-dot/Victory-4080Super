@@ -1205,6 +1205,17 @@ static PRESENT_US: [std::sync::atomic::AtomicU64; 1] = [std::sync::atomic::Atomi
 static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// The microseconds of `COPY_BACK[0]`, split by the site that charged
+/// them (Brief 80 Step 0): [0] the relay thread's landing in
+/// `relay_land`, [1] the submit lane's `settle`, [2] `settle_stale`.
+/// The aggregate alone mixes threads and cannot say how much copying
+/// back sits on the submit lane; the three sites sum to it.
+static COPY_BACK_SITE: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued; how much of
 /// that while the thread that holds the submission lock was working (the
@@ -6632,7 +6643,7 @@ impl Host {
                     }
                 }
                 crate::land::spent(crate::land::stat::DONE, finishing);
-                COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+                { let spent = landing.elapsed().as_micros() as u64; COPY_BACK[0].fetch_add(spent, Ordering::Relaxed); COPY_BACK_SITE[0].fetch_add(spent, Ordering::Relaxed); }
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
             }
@@ -7177,7 +7188,7 @@ impl Host {
                 if Self::landed_touches_shader_heap(&flights_ref) {
                     crate::port_journal::prep_wrote();
                 }
-                COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+                { let spent = copying.elapsed().as_micros() as u64; COPY_BACK[0].fetch_add(spent, Ordering::Relaxed); COPY_BACK_SITE[1].fetch_add(spent, Ordering::Relaxed); }
             }
             // In the order given: what tells the title the card is done.
             let mut last = 0;
@@ -7764,7 +7775,7 @@ impl Host {
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
-        COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+        { let spent = copying.elapsed().as_micros() as u64; COPY_BACK[0].fetch_add(spent, Ordering::Relaxed); COPY_BACK_SITE[2].fetch_add(spent, Ordering::Relaxed); }
         let mut texture_scratch = crate::texback::Scratch::default();
         for list in runs {
             // Read backs first: a value written at the bottom of the pipe
@@ -11272,6 +11283,9 @@ impl Meter {
             let [back_ms, back_mb] = [0, 1].map(|i| {
                 COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
             });
+            let [back_relay_ms, back_settle_ms, back_stale_ms] = [0, 1, 2].map(|i| {
+                COPY_BACK_SITE[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames
+            });
             let dropped = crate::draw::take_dropped() as f64 / frames;
             let indirect = crate::list::take_indirect() as f64 / frames;
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -11323,6 +11337,13 @@ impl Meter {
                          with less than was mapped (looked at again)"
                     );
                 }
+            }
+            if back_relay_ms + back_settle_ms + back_stale_ms > 0.0 {
+                tracing::info!(
+                    "copying back per frame by the site that charged it (Brief 80 Step 0): {back_relay_ms:.1} ms landing on the relay thread, \
+                     {back_settle_ms:.1} ms in settle on the submit lane, {back_stale_ms:.1} ms in settle_stale; the three sum to the \
+                     frame line's copying back ({back_ms:.1} ms)"
+                );
             }
             {
                 let [copies, joined] = [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);
