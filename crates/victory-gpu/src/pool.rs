@@ -46,6 +46,13 @@ fn tight_local_budget(was_tight: bool, memory: Option<[u64; 4]>) -> bool {
     budget.saturating_sub(used) <= if was_tight { 3072 << 20 } else { 2560 << 20 }
 }
 
+/// Whether `VICTORY_HEADROOM_SPARES` found the card's budget headroom tight
+/// at its last look ([`room`]): what would spend memory ahead of need yields
+/// (`crate::texture::ahead`). Never while that switch is off.
+pub(crate) fn headroom_tight() -> bool {
+    TIGHT_LOCAL_BUDGET.load(Ordering::Relaxed)
+}
+
 fn texture_limits(limit: usize, ahead: usize, tight: bool) -> (usize, usize) {
     if tight { (limit.min(SPARE), ahead.min(limit).min(1)) } else { (limit, ahead.min(limit)) }
 }

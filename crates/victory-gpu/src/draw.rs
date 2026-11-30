@@ -2437,6 +2437,9 @@ impl State {
         mut sync: Option<&mut BakeSync>,
     ) {
         static RESCUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        // First uploads planned in lists not yet submitted are the bake's
+        // lists' now: their slots go back to the queue the bake's pass reads.
+        crate::texture::ahead::unplan();
         let drained = crate::texture::ahead::drain();
         let mut settled = false;
         let mut flipped = 0usize;
@@ -3123,11 +3126,22 @@ impl State {
                 && !sync_bake
                 && crate::descriptor::host::show_after()
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
+            // A slot that names a texture no list has used, with the bindless
+            // first use on (`VICTORY_UPLOAD_AHEAD_BINDLESS=1`): its upload is
+            // read at this list's submission for the copy queue, and the slot
+            // shows it once that has run and its bytes were checked. If the
+            // texture is not taken so, the slot is made at once, as without.
+            let bindless = !late
+                && !shows_other
+                && !baking
+                && !sync_bake
+                && crate::texture::ahead::bindless()
+                && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
             // The view and the record it came from are read once: the upload
             // and whatever shows the slot later refer to that record, not to
             // one the title wrote to the slot meanwhile.
             let ((view, upload_key, placed), deferred) = crate::residency::upload_deferred_during(|| {
-                let (view, upload_key) = if sync_bake || shows_other || late {
+                let (view, upload_key) = if sync_bake || shows_other || late || bindless {
                     match heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle)) {
                         Some((view, key)) => (Some(view), Some(key)),
                         None => (None, None),
@@ -3146,7 +3160,7 @@ impl State {
                     }
                 }).1
             };
-            let at_once_deferred = || (late || (sync_bake && upload_key.is_some())) && mirror_deferred();
+            let at_once_deferred = || (late || bindless || (sync_bake && upload_key.is_some())) && mirror_deferred();
             if deferred || crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -3222,20 +3236,31 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
+            let mapped = there.filter(|_| partly.is_none()).unwrap_or(u64::MAX);
             let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
-                crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
+                crate::texture::ahead::take(resource, first, mapped)
+            } else if bindless
+                && !tabled
+                && upload_key.is_some()
+                && heap.handle(index).is_some()
+                && texture.is_some_and(crate::pool::fresh)
+            {
+                crate::texture::ahead::plan(list, resource, first, mapped)
             } else {
                 None
             };
             if let Some(ahead) = &ahead {
                 use crate::texture::ahead::Taken;
-                let (Taken::New(job) | Taken::Known(job)) = ahead;
+                let (Taken::New(job) | Taken::Known(job) | Taken::Planned(job)) = ahead;
                 if let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
                     host.texture_slot_show_ahead(job, index, handle, key);
                 }
                 if let Taken::New(job) = ahead {
                     crate::texture::ahead::send(job);
                 }
+            } else if bindless && at_once_deferred() {
+                served = false;
+                break;
             }
             if ahead.is_none() && crate::residency::upload_refused() {
                 served = false;

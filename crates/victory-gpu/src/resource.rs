@@ -1244,6 +1244,10 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// What a first upload there landed, until a slot shows it after its
+    /// bytes were checked or the lists take the texture
+    /// (`crate::texture::ahead::verify`).
+    pub(crate) ahead_ready: std::sync::Mutex<Option<crate::texture::ahead::Ready>>,
     /// Cached levels to upload, and the levels published by a submission.
     pub(crate) prefill: Option<std::sync::Arc<crate::texture::Prefill>>,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
@@ -2440,6 +2444,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            ahead_ready: Default::default(),
             prefill: None,
             flags,
         }
@@ -2466,6 +2471,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            ahead_ready: Default::default(),
             prefill: None,
             flags,
         }

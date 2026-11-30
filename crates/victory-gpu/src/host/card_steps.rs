@@ -229,6 +229,10 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
                 .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
             Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
             Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
+            Step::Ahead(_, staging) => {
+                let (at, len) = staging.memory();
+                copies.iter().any(|w| w.from < at + len && at < w.to)
+            }
             _ => false,
         })
     })
@@ -734,7 +738,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     asked: read_blocked(written, *src, *len),
                     to: to.is_some(),
                 },
-                Step::Texture(staging) => {
+                Step::Texture(staging) | Step::Ahead(_, staging) => {
                     let (at, len) = staging.memory();
                     Does::Read {
                         from: at,

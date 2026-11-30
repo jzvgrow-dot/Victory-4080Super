@@ -3470,6 +3470,9 @@ enum Step {
     /// Brings a texture's staging buffer up to date: once per submission,
     /// whichever lists sample it, until a title copy intervenes.
     Texture(std::sync::Arc<crate::texture::Staging>),
+    /// Reads a texture's first upload here, in the order of the steps, for
+    /// the copy queue (`crate::texture::ahead::plan`).
+    Ahead(crate::texture::ahead::Planned, std::sync::Arc<crate::texture::Staging>),
     /// Reads a CPU-written linear movie plane into a per-list upload buffer.
     Plane((usize, usize), Box<dyn Fn() + Send>),
     /// A title buffer copy that the list does on the card ([`place`]): what
@@ -4398,7 +4401,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 }
-                Step::Texture(staging) => {
+                Step::Texture(staging) | Step::Ahead(_, staging) => {
                     let (at, len) = staging.memory();
                     if touches(written, at, at + len) {
                         if count {
@@ -9273,6 +9276,17 @@ impl HostList {
         self.deferred().copies.push(Step::Texture(staging));
     }
 
+    /// Reads a texture's first upload here when the list is submitted, in
+    /// the order of its steps, for the copy queue: the list records no copy
+    /// of it (`crate::texture::ahead::plan`).
+    pub(crate) fn defer_ahead(
+        &self,
+        planned: crate::texture::ahead::Planned,
+        staging: std::sync::Arc<crate::texture::Staging>,
+    ) {
+        self.deferred().copies.push(Step::Ahead(planned, staging));
+    }
+
     /// A copy source owned exclusively by this list until reset after its
     /// last execution. A different list can prepare its movie plane concurrently.
     pub(crate) fn plane_upload(
@@ -9430,6 +9444,13 @@ impl HostList {
                             batch.refresh_textures();
                         }
                     }
+                    continue;
+                }
+                Step::Ahead(planned, staging) => {
+                    // Read here, after every title copy before it and before
+                    // any after it, as the list's own upload would be.
+                    let _step = crate::timeline::span("a texture's first upload read for the copy queue");
+                    crate::texture::ahead::stage(planned, staging);
                     continue;
                 }
                 Step::Plane((_, len), fill) => {

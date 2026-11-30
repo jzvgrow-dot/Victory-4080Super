@@ -3905,6 +3905,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     };
     forget_views(first, freed_end);
     forget_placeholders(first, freed_end);
+    crate::texture::ahead::remapped(first * BLOCK, (freed_end - first) * BLOCK);
     // (Whole blocks: a neighbour's read-only part is forgotten with them,
     // which only costs it its cut.)
     crate::gpuro::forgotten(first * BLOCK, (freed_end - first) * BLOCK);
@@ -3977,6 +3978,8 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::descriptor::host::remapped(at, len);
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
+    // Nor what a texture's first upload read there.
+    crate::texture::ahead::remapped(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
