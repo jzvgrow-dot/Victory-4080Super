@@ -11482,6 +11482,11 @@ impl Meter {
                 #[cfg(feature = "diagnostics")]
                 tracing::info!("textures shown since the last of these lines, about 5 s (crate::texlate, by window): {}", crate::texlate::window_line());
                 #[cfg(feature = "diagnostics")]
+                tracing::info!(
+                    "texture uploads a frame late since the last of these lines, about 5 s (crate::texture::late, VICTORY_PRELUDE_UPLOADS Step 0): {}",
+                    crate::texture::late::line(crate::frame::current())
+                );
+                #[cfg(feature = "diagnostics")]
                 if crate::gpuro::on() {
                     tracing::info!(
                         ranges = crate::gpuro::TRIMMED[0].load(Ordering::Relaxed),

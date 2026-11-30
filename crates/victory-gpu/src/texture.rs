@@ -16,6 +16,8 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod late;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -99,6 +101,10 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// Diagnostics: the submissions it was last copied and found changed
+    /// in, for the count of uploads a frame late ([`late`]).
+    #[cfg(feature = "diagnostics")]
+    late: late::Stamps,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -848,6 +854,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         list.defer_texture(staging);
         return;
     }
+    // The other side of that branch: a copy of a change a check at a
+    // submission found and that submission did not carry is a frame late
+    // (`late`, `VICTORY_PRELUDE_UPLOADS`' Step 0).
+    #[cfg(feature = "diagnostics")]
+    if staging.uploaded.load(Relaxed) && staging.dirty.load(Relaxed) {
+        staging.late.charge(staging.bytes);
+    }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
     if no_wait() && fill_unlocked() {
@@ -866,6 +879,8 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         list.defer_host(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            staging.late.copied(crate::host::submissions().0);
         });
     }
     // A host copy that took the place of one with fewer levels: the slots
@@ -1450,6 +1465,10 @@ impl Staging {
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
+            #[cfg(feature = "diagnostics")]
+            if blind {
+                self.late.blind(crate::host::submissions().0);
+            }
             if blind && hot_textures() {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
@@ -1493,6 +1512,8 @@ impl Staging {
                 if !last.accept_partial(read) {
                     return false;
                 }
+                #[cfg(feature = "diagnostics")]
+                self.late.partly(crate::host::submissions().0);
                 self.detile(read);
                 true
             });
@@ -1642,6 +1663,8 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        self.late.changed(crate::host::submissions().0);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -2109,6 +2132,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        #[cfg(feature = "diagnostics")]
+        late: Default::default(),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
