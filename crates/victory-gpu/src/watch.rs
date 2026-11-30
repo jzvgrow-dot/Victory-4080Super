@@ -514,7 +514,7 @@ thread_local! {
 /// and nanoseconds; the lane's waits for it (both kinds) and nanoseconds;
 /// takings alone found needless and left out; notings done shared; waits for
 /// a part and nanoseconds.
-static PORT7: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+static PORT7: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 const P7_ALONE: usize = 0;
 /// (A count and its nanoseconds next to it, as the others below.)
 const P7_ALONE_WAITS: usize = 1;
@@ -523,6 +523,11 @@ const P7_LANE_WAITS: usize = 5;
 const P7_SKIPPED: usize = 7;
 const P7_SHARED_NOTES: usize = 8;
 const P7_PART_WAITS: usize = 9;
+/// Brief 82 noting-CPU counter (a count and its nanoseconds next to it,
+/// as the others above): time spent inside the note/answer entry points
+/// themselves, as opposed to waiting for their locks (the waits above).
+const P7_NOTE_CALLS: usize = 11;
+const P7_NOTE_NS: usize = 12;
 
 fn port7_count(what: usize, n: u64) {
     PORT7[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -539,8 +544,31 @@ fn port7_waited(what: usize, began: std::time::Instant) {
     }
 }
 
+/// Brief 82: times one note/answer entry point ([`writes`], [`wrote`],
+/// [`landed_beside`]) from entry to return, early returns included (Drop).
+/// Records only while the port-7 switch is on, so the default path pays
+/// one branch. The elapsed time includes any lock wait inside the entry
+/// point; the port-7 line already reports those waits separately, so the
+/// noting CPU is the line's note ms minus the reported wait ms.
+struct NoteCpu(std::time::Instant);
+
+impl NoteCpu {
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
+
+impl Drop for NoteCpu {
+    fn drop(&mut self) {
+        if port_journal() {
+            port7_count(P7_NOTE_CALLS, 1);
+            port7_count(P7_NOTE_NS, self.0.elapsed().as_nanos() as u64);
+        }
+    }
+}
+
 /// Renderer port #7's journal counts, taken ([`crate::port_journal::line`]).
-pub(crate) struct Port7Counts([u64; 12]);
+pub(crate) struct Port7Counts([u64; 14]);
 
 pub(crate) fn port_journal_counts() -> Port7Counts {
     Port7Counts(std::array::from_fn(|i| PORT7[i].swap(0, std::sync::atomic::Ordering::Relaxed)))
@@ -554,7 +582,7 @@ impl Port7Counts {
         format!(
             "the lane waited for its lock {:.1} times, {:.2} ms; all threads waited to take it alone {:.1} times ({:.2} ms) of {:.1} \
              takings alone, shared {:.1} times ({:.2} ms); {:.1} takings alone found needless, {:.1} notings done shared, {:.1} waits \
-             for a part ({:.2} ms)",
+             for a part ({:.2} ms); noting CPU {:.2} ms in {:.1} note/answer calls",
             n(P7_LANE_WAITS),
             ms(P7_LANE_WAITS + 1),
             n(P7_ALONE_WAITS),
@@ -566,6 +594,8 @@ impl Port7Counts {
             n(P7_SHARED_NOTES),
             n(P7_PART_WAITS),
             ms(P7_PART_WAITS + 1),
+            ms(P7_NOTE_NS),
+            n(P7_NOTE_CALLS),
         )
     }
 }
@@ -1237,6 +1267,7 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    let _note_cpu = NoteCpu::start();
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if port_journal() && (len == 0 || !journal().kept) {
@@ -1374,6 +1405,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    let _note_cpu = NoteCpu::start();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
@@ -2792,6 +2824,7 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    let _note_cpu = NoteCpu::start();
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
@@ -6066,6 +6099,23 @@ mod port7_tests {
     fn rng(seed: &mut u64, n: usize) -> usize {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (*seed >> 33) as usize % n.max(1)
+    }
+
+    /// Brief 82: the noting-CPU guard records a call (and its time) only
+    /// while the port-7 switch is on.
+    #[test]
+    fn note_cpu_guard_records_only_with_the_switch() {
+        let _one = one_asking_test();
+        PORT_JOURNAL_IN_TEST.with(|t| t.set(false));
+        let _ = port_journal_counts();
+        { let _g = NoteCpu::start(); }
+        assert_eq!(port_journal_counts().0[P7_NOTE_CALLS], 0);
+        PORT_JOURNAL_IN_TEST.with(|t| t.set(true));
+        { let _g = NoteCpu::start(); }
+        let counts = port_journal_counts();
+        assert_eq!(counts.0[P7_NOTE_CALLS], 1);
+        assert!(counts.per_frame(1.0).contains("noting CPU"));
+        PORT_JOURNAL_IN_TEST.with(|t| t.set(false));
     }
 
     /// The parts of a range, its pieces, and what is read of it a part at a
