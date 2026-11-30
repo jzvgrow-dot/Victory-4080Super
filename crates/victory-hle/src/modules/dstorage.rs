@@ -1601,6 +1601,23 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
                 BCPACK_REFUSED.fetch_add(1, Ordering::Relaxed);
                 BCPACK_REFUSED_BYTES
                     .fetch_add(request.destination_size as u64, Ordering::Relaxed);
+                // Refusal fill (`VICTORY_BCPACK_FILL`, default off): the
+                // destination is never left holding stale bytes the GPU
+                // would sample as a texture. The fill goes through
+                // `into_destination`, so it also fires the landed/written
+                // notices - right here, because the (neutral) bytes ARE
+                // there now. The request still fails with the same `hr`
+                // (fill-then-error): the title's error handling is
+                // unchanged, only the sampled bytes change.
+                if let Some(fill) = bcpack_fill() {
+                    let filled = into_destination(request, size, |out| {
+                        tile_bcpack_neutral(out, bc, fill);
+                        Ok(out.len())
+                    });
+                    if filled.is_ok() {
+                        BCPACK_FILLED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 return Err(hr);
             }
         }
@@ -1891,6 +1908,86 @@ static READING: AtomicU64 = AtomicU64::new(0);
 /// BCPack requests refused for want of valid tables, and the destination
 /// bytes they would have filled (Brief 59 Spec B1): counted at the
 /// refusal site in `execute`, swapped into the debug summary every 5 s.
+/// What a refused BCPack destination is filled with (`VICTORY_BCPACK_FILL`):
+/// `grey` for a per-format neutral block, `zero` for zero blocks. Unset or
+/// anything else: no fill - the refusal leaves the destination untouched,
+/// as before.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BcpackFill {
+    Grey,
+    Zero,
+}
+
+fn bcpack_fill() -> Option<BcpackFill> {
+    static FILL: OnceLock<Option<BcpackFill>> = OnceLock::new();
+    *FILL.get_or_init(|| {
+        match std::env::var("VICTORY_BCPACK_FILL").as_deref().map(str::trim) {
+            Ok("grey") => Some(BcpackFill::Grey),
+            Ok("zero") => Some(BcpackFill::Zero),
+            _ => None,
+        }
+    })
+}
+
+/// One neutral block for BCPack format `bc`, and the block's length in
+/// bytes (8 for BC1/BC4, 16 for BC3/BC5/BC6H/BC7). A destination is a
+/// stream of these blocks, so a flat fill tiles one block pattern - a
+/// repeated raw byte would not decode flat for every format.
+///
+/// Grey blocks are equal-endpoint blocks: every pixel decodes to the
+/// endpoint value, whatever the indices say (they are all zero anyway).
+/// BC1: both RGB565 endpoints are 0x8410 (0.516 / 0.508 / 0.516). BC3 adds
+/// a BC4-style alpha block with both endpoints at 0x80. BC4: both 8-bit
+/// endpoints at 0x80 (UNORM 0.502; an SNORM destination reads a flat -1.0
+/// instead - still flat, never speckle). BC5 is two BC4 blocks. BC6H/BC7
+/// grey blocks are not byte-trivial (mode bits plus packed endpoints) and
+/// stay on the zero fallback - flat black - until a decode round-trip
+/// test proves a grey construction.
+fn bcpack_neutral_block(bc: u8, fill: BcpackFill) -> ([u8; 16], usize) {
+    let len = match bc {
+        1 | 4 => 8,
+        _ => 16,
+    };
+    let mut block = [0u8; 16];
+    if fill == BcpackFill::Grey {
+        match bc {
+            1 => {
+                block[0..2].copy_from_slice(&0x8410u16.to_le_bytes());
+                block[2..4].copy_from_slice(&0x8410u16.to_le_bytes());
+            }
+            3 => {
+                block[0] = 0x80;
+                block[1] = 0x80;
+                block[8..10].copy_from_slice(&0x8410u16.to_le_bytes());
+                block[10..12].copy_from_slice(&0x8410u16.to_le_bytes());
+            }
+            4 => {
+                block[0] = 0x80;
+                block[1] = 0x80;
+            }
+            5 => {
+                block[0] = 0x80;
+                block[1] = 0x80;
+                block[8] = 0x80;
+                block[9] = 0x80;
+            }
+            _ => {}
+        }
+    }
+    (block, len)
+}
+
+/// Tiles the neutral block for `bc` across `out`. A trailing partial
+/// block (the destination size is a whole number of blocks on this path
+/// by construction) gets the block's prefix, so no byte is left stale.
+fn tile_bcpack_neutral(out: &mut [u8], bc: u8, fill: BcpackFill) {
+    let (block, len) = bcpack_neutral_block(bc, fill);
+    for chunk in out.chunks_mut(len) {
+        chunk.copy_from_slice(&block[..chunk.len()]);
+    }
+}
+
+static BCPACK_FILLED: AtomicU64 = AtomicU64::new(0);
 static BCPACK_REFUSED: AtomicU64 = AtomicU64::new(0);
 static BCPACK_REFUSED_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -2268,6 +2365,53 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn bcpack_neutral_blocks_are_flat_by_construction() {
+        // BC1 grey: equal RGB565 endpoints, all indices zero - every
+        // pixel is the endpoint colour regardless of the colour0/colour1
+        // interpolation rule.
+        let (block, len) = bcpack_neutral_block(1, BcpackFill::Grey);
+        assert_eq!(len, 8);
+        assert_eq!(&block[..8], &[0x10, 0x84, 0x10, 0x84, 0, 0, 0, 0]);
+        // BC3 grey: flat alpha block (0x80/0x80, indices zero) in front
+        // of the BC1 colour block.
+        let (block, len) = bcpack_neutral_block(3, BcpackFill::Grey);
+        assert_eq!(len, 16);
+        assert_eq!(&block[..8], &[0x80, 0x80, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&block[8..16], &[0x10, 0x84, 0x10, 0x84, 0, 0, 0, 0]);
+        // BC4 grey: equal 8-bit endpoints; BC5 is two BC4 blocks.
+        let (block, len) = bcpack_neutral_block(4, BcpackFill::Grey);
+        assert_eq!(len, 8);
+        assert_eq!(&block[..8], &[0x80, 0x80, 0, 0, 0, 0, 0, 0]);
+        let (block, len) = bcpack_neutral_block(5, BcpackFill::Grey);
+        assert_eq!(len, 16);
+        assert_eq!(&block[..8], &[0x80, 0x80, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&block[8..16], &[0x80, 0x80, 0, 0, 0, 0, 0, 0]);
+        // BC6H/BC7 grey is not proven yet: zero fallback (flat black).
+        for bc in [6, 7] {
+            let (block, len) = bcpack_neutral_block(bc, BcpackFill::Grey);
+            assert_eq!(len, 16);
+            assert_eq!(block, [0u8; 16]);
+        }
+        // Zero mode is zero blocks for every format.
+        for bc in [1, 3, 4, 5, 6, 7] {
+            let (block, _) = bcpack_neutral_block(bc, BcpackFill::Zero);
+            assert_eq!(block, [0u8; 16]);
+        }
+    }
+
+    #[test]
+    fn bcpack_neutral_fill_tiles_whole_blocks_and_covers_partials() {
+        let mut out = [0xaau8; 40];
+        tile_bcpack_neutral(&mut out, 1, BcpackFill::Grey);
+        let (block, len) = bcpack_neutral_block(1, BcpackFill::Grey);
+        for chunk in out.chunks(len) {
+            assert_eq!(chunk, &block[..chunk.len()]);
+        }
+        assert!(out.iter().all(|b| *b != 0xaa));
+    }
+
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
