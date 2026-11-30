@@ -726,6 +726,9 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
 /// request (`R`: queue, number, file, offset, source bytes, destination
 /// bytes, options, when enqueued, submitted, started, done, result), every
 /// status entry written (`S`: array, number, when enqueued, when written),
+/// every submit-to-start wait over a second (`W`: sequence, lane, class,
+/// wait, running and waiting totals, staged and staging bytes, staging
+/// refusals so far, starved, this worker's gap since its last finish),
 /// the title's first look at it after (`P`: array, when written, when
 /// seen), every file opened (`F`), and each second what the title's mapping
 /// calls cost (`M`, `xmem::map_costs`). Times are milliseconds since the
@@ -835,6 +838,64 @@ pub(crate) mod stream_log {
             stamps.cyc
         ));
     }
+
+    /// One `W` line (Brief 73): a request that waited over a second
+    /// between submit and start, with the scheduler's occupancy read from
+    /// the lanes guard at the start. A pure formatter so the field order
+    /// is pinned by a unit test.
+    pub(super) fn wait_line(
+        seq: u64,
+        lane: u64,
+        class: usize,
+        wait_ms: u64,
+        running: usize,
+        waiting: usize,
+        staged: u64,
+        staging: u64,
+        refused: u64,
+        starved: bool,
+        gap_ms: u64,
+    ) -> String {
+        format!(
+            "W\t{seq}\t{lane}\t{class}\t{wait_ms}\t{running}\t{waiting}\t{staged}\t{staging}\t{refused}\t{}\t{gap_ms}",
+            starved as u8
+        )
+    }
+
+    /// Emits the `W` line for a long submit-to-start wait; a no-op
+    /// unless the stream log is on.
+    pub(super) fn waited(
+        job: &Job,
+        class: usize,
+        wait_ms: u64,
+        running: usize,
+        waiting: usize,
+        staged: u64,
+        staging: u64,
+        refused: u64,
+        starved: bool,
+        gap_ms: u64,
+    ) {
+        if !on() {
+            return;
+        }
+        line(format_args!(
+            "{}",
+            wait_line(
+                job.seq, job.lane, class, wait_ms, running, waiting, staged, staging, refused,
+                starved, gap_ms
+            )
+        ));
+    }
+}
+
+thread_local! {
+    /// When this worker last finished a request (Brief 73): the gap
+    /// between that finish and this worker's next start separates a
+    /// worker slow to come back (finish path, re-lock) from workers
+    /// asleep while reads wait.
+    static LAST_FINISH: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -845,6 +906,33 @@ fn work(scheduler: &'static Scheduler) {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        // Brief 73 occupancy stamp: a submit-to-start wait over a
+        // second, with the occupancy read from the guard still held.
+        if stream_log::on() {
+            if let Some(submitted) = job.note.submitted {
+                let wait_ms = submitted.elapsed().as_millis() as u64;
+                if wait_ms > 1_000 {
+                    let class = lanes.lanes.get(&job.lane).map_or(0, |l| l.class);
+                    let running: usize = lanes.lanes.values().map(|l| l.running.len()).sum();
+                    let waiting: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
+                    let gap_ms = LAST_FINISH
+                        .with(|f| f.get())
+                        .map_or(0, |t| t.elapsed().as_millis() as u64);
+                    stream_log::waited(
+                        &job,
+                        class,
+                        wait_ms,
+                        running,
+                        waiting,
+                        lanes.staged,
+                        lanes.staging,
+                        lanes.refused,
+                        lanes.starved,
+                        gap_ms,
+                    );
+                }
+            }
+        }
         drop(lanes);
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
@@ -861,6 +949,7 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        LAST_FINISH.with(|f| f.set(Some(std::time::Instant::now())));
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -2210,6 +2299,14 @@ mod tests {
             S_OK
         );
         file
+    }
+
+    #[test]
+    fn wait_line_renders_every_occupancy_field() {
+        let line = stream_log::wait_line(7, 3, 1, 1_500, 5, 42, 1_024, 33_554_432, 2, true, 250);
+        assert_eq!(line, "W\t7\t3\t1\t1500\t5\t42\t1024\t33554432\t2\t1\t250");
+        let line = stream_log::wait_line(8, 3, 0, 1_001, 0, 1, 0, 33_554_432, 0, false, 0);
+        assert_eq!(line, "W\t8\t3\t0\t1001\t0\t1\t0\t33554432\t0\t0\t0");
     }
 
     #[test]
