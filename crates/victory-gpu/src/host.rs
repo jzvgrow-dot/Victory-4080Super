@@ -2052,6 +2052,13 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: prelude_pool::Slot,
+    /// `VICTORY_PRELUDE_UPLOADS`: the textures the list samples without a
+    /// copy (their host copies were up to date when it was recorded), with
+    /// their staging: claims its submission may take
+    /// (`crate::texture::prelude`), and the list that runs the copies of
+    /// those taken, between `prelude` and this one, made when first needed.
+    claims: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::texture::Staging>)>>,
+    uploads: prelude_pool::Slot,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -5800,6 +5807,8 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
+                claims: Mutex::default(),
+                uploads: prelude_pool::Slot::Owned(OnceLock::new()),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -7475,6 +7484,8 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        // Where each run's own list is in `lists` (after its prelude).
+        let mut owns = Vec::with_capacity(runs.len());
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -7492,12 +7503,36 @@ impl Host {
                     _ => crate::copystat::Timed::Title(_run),
                 },
             ));
+            owns.push(lists.len());
             lists.push(list.list.cast().ok());
         }
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush(None, None);
         crate::watch::ask_once_end();
+        // `VICTORY_PRELUDE_UPLOADS`: the claim point. Every refresh of the
+        // submission is done; in list order, the claims of textures found
+        // changed are taken, once each, and their copies run just before the
+        // commands of the list that claimed them first.
+        if crate::texture::prelude_uploads() {
+            stage.next("submit: uploads before their lists");
+            let uploads: Vec<(usize, ID3D12CommandList)> = runs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, list)| list.upload_prelude(this_submission).map(|u| (i, u)))
+                .collect();
+            for (i, upload) in uploads.into_iter().rev() {
+                let at = owns[i];
+                lists.insert(at, Some(upload));
+                firsts.iter_mut().skip(i + 1).for_each(|first| *first += 1);
+                #[cfg(feature = "diagnostics")]
+                {
+                    marks.iter_mut().filter(|m| m.0 >= at).for_each(|m| m.0 += 1);
+                    let place = marks.partition_point(|m| m.0 < at);
+                    marks.insert(place, (at, crate::copystat::Timed::Prelude));
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
@@ -8268,6 +8303,7 @@ impl HostList {
         };
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.claims.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -9274,6 +9310,100 @@ impl HostList {
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
         self.deferred().copies.push(Step::Texture(staging));
+    }
+
+    /// `VICTORY_PRELUDE_UPLOADS`: the list samples `copy`'s texture and
+    /// records no copy of it; its submission may take the claim
+    /// ([`HostList::upload_prelude`]).
+    pub(crate) fn claim_upload(
+        &self,
+        copy: std::sync::Arc<crate::resource::HostTexture>,
+        staging: std::sync::Arc<crate::texture::Staging>,
+    ) {
+        let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+        if !claims.iter().any(|(_, s)| std::sync::Arc::ptr_eq(s, &staging)) {
+            claims.push((copy, staging));
+        }
+    }
+
+    /// How many claims the list holds (tests).
+    #[cfg(test)]
+    pub(crate) fn claimed(&self) -> usize {
+        self.claims.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// At the claim point of submission `n`, once all its refreshes are
+    /// done: the copies of the list's claims taken (their textures found
+    /// changed, no copy carried, not taken by an earlier list of the
+    /// submission), recorded on the list's upload prelude, which runs after
+    /// its state prelude and before its commands. Only a texture whose state
+    /// at the list's start the list knows is claimed: it goes from there to
+    /// the copy destination and back. `None`: none taken, or no list to
+    /// record them on (today's path: the next list that samples them).
+    fn upload_prelude(&self, n: u64) -> Option<ID3D12CommandList> {
+        const COPY_DEST: u32 = 0x400;
+        let claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+        if claims.is_empty() {
+            return None;
+        }
+        let known: Vec<_> = {
+            let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            claims
+                .iter()
+                .filter_map(|(copy, staging)| {
+                    let (first, ..) = states.get(&(std::sync::Arc::as_ptr(copy) as usize))?;
+                    (copy.serial == staging.serial()).then_some((copy, staging, *first))
+                })
+                .collect()
+        };
+        let taken = crate::texture::prelude::take_all(known.iter().map(|(_, staging, _)| staging.claim()), n);
+        if taken.is_empty() {
+            return None;
+        }
+        let taken: Vec<_> = taken.into_iter().map(|i| known[i]).collect();
+        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        let moves = |back: bool| -> Vec<D3D12_RESOURCE_BARRIER> {
+            taken
+                .iter()
+                .filter(|(_, _, first)| *first != COPY_DEST)
+                .map(|(copy, _, first)| {
+                    let (from, to) = if back { (COPY_DEST, *first) } else { (*first, COPY_DEST) };
+                    transition(&copy.texture, host_state(from), host_state(to))
+                })
+                .collect()
+        };
+        let (to_copy, back) = (moves(false), moves(true));
+        let recorded = self.uploads.record(&prelude_pool::IDLE, |(allocator, list)| {
+            // SAFETY: the upload prelude is not executing (the list's last
+            // submission has run); the textures and staging buffers live
+            // until the list is reset.
+            let recorded = unsafe {
+                allocator.Reset().and_then(|()| {
+                    list.Reset(allocator, None)?;
+                    if !to_copy.is_empty() {
+                        list.ResourceBarrier(&to_copy);
+                    }
+                    for (copy, staging, _) in &taken {
+                        staging.record_prelude_copy(list, &copy.texture);
+                    }
+                    if !back.is_empty() {
+                        list.ResourceBarrier(&back);
+                    }
+                    list.Close()
+                })
+            };
+            match recorded {
+                Ok(()) => list.cast().ok(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "an upload prelude did not record: its textures wait for the next list");
+                    None
+                }
+            }
+        })??;
+        for (_, staging, _) in &taken {
+            staging.copied_by_prelude(n);
+        }
+        Some(recorded)
     }
 
     /// Reads a texture's first upload here when the list is submitted, in

@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod prelude;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod late;
 
@@ -101,6 +102,11 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// `VICTORY_PRELUDE_UPLOADS` ([`prelude`]): the submission whose
+    /// preparing carried a list's copy of it, and the one whose upload
+    /// prelude took its claim.
+    carried_in: std::sync::atomic::AtomicU64,
+    prelude_in: std::sync::atomic::AtomicU64,
     /// Diagnostics: the submissions it was last copied and found changed
     /// in, for the count of uploads a frame late ([`late`]).
     #[cfg(feature = "diagnostics")]
@@ -688,6 +694,29 @@ thread_local! {
     pub(crate) static PICKING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether a list that samples a texture whose host copy is up to date leaves
+/// a claim its submission takes if the check there finds the title's bytes
+/// changed: the copy then runs in that submission, before the list's
+/// commands, not in the next list that samples the texture ([`prelude`];
+/// `VICTORY_PRELUDE_UPLOADS=1`; off).
+pub(crate) fn prelude_uploads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PRELUDE_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_UPLOADS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRELUDE_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Since the start: copies made by upload preludes ([`prelude_uploads`]),
+/// and their bytes.
+static PRELUDE_UPLOADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Whether a staging buffer made for one upload of a texture picked by index
 /// is filled without asking the write watch and the guards
 /// (`VICTORY_TEXTURE_ONCE=0`: with, as before). What they say is for the next
@@ -851,6 +880,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if prefill.is_none() && !baking && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
+        // `VICTORY_PRELUDE_UPLOADS`: and a claim, which the submission takes
+        // if that check finds a change ([`prelude`]).
+        if prelude_uploads() && !staging.on_demand {
+            list.claim_upload(copy.clone(), staging.clone());
+        }
         list.defer_texture(staging);
         return;
     }
@@ -879,6 +913,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         list.defer_host(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
+            if prelude_uploads() {
+                staging.carried_in.store(crate::host::submissions().0, Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             staging.late.copied(crate::host::submissions().0);
         });
@@ -1367,6 +1404,68 @@ impl Staging {
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+    }
+
+    /// [`crate::resource::HostTexture::serial`] of the host copy it uploads
+    /// into.
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// What a claim of it looks at ([`prelude`]).
+    pub(crate) fn claim(&self) -> prelude::Claim<'_> {
+        prelude::Claim {
+            uploaded: &self.uploaded,
+            dirty: &self.dirty,
+            carried_in: &self.carried_in,
+            taken_in: &self.prelude_in,
+        }
+    }
+
+    /// Records the copy of the whole staging buffer into `texture`, in the
+    /// copy destination state, on an upload prelude ([`prelude`]).
+    ///
+    /// # Safety
+    /// `list` is open; the staging buffer and `texture` live until it has run.
+    pub(crate) unsafe fn record_prelude_copy(&self, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) {
+        for (i, footprint) in self.footprints.iter().enumerate() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: self.first - self.level0 + i as u32 },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(&self.buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: self.base + footprint.Offset, ..*footprint },
+                },
+            };
+            // SAFETY: the caller's.
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+    }
+
+    /// The upload prelude of submission `n` copies it: as a list's copy
+    /// does when its submission is prepared.
+    pub(crate) fn copied_by_prelude(&self, n: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.uploaded.store(true, Relaxed);
+        self.dirty.store(false, Relaxed);
+        self.note_held();
+        #[cfg(feature = "diagnostics")]
+        self.late.copied(n);
+        let _ = n;
+        let count = PRELUDE_UPLOADS[0].fetch_add(1, Relaxed) + 1;
+        let bytes = PRELUDE_UPLOADS[1].fetch_add(self.bytes, Relaxed) + self.bytes;
+        if count.is_power_of_two() {
+            tracing::info!(
+                "texture uploads made in the submission whose check found the change (VICTORY_PRELUDE_UPLOADS=1), since the start: {count}, {} MB",
+                bytes >> 20
+            );
+        }
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -2132,6 +2231,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        carried_in: std::sync::atomic::AtomicU64::new(0),
+        prelude_in: std::sync::atomic::AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         late: Default::default(),
     });
@@ -2370,6 +2471,135 @@ mod prefill_tests {
             }
             readback.Unmap(0, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod prelude_upload_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// A placed 256x256 BC7 texture of nine levels in memory of our own,
+    /// filled with a pattern: its title texture, memory and bytes.
+    fn placed() -> Option<(This, *mut u8, usize)> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc)? as usize;
+        // SAFETY: memory of our own that stays for the test.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { (0..whole).for_each(|i| at.add(i).write((i * 7 + i / 311) as u8)) };
+        let texture = crate::resource::texture_at(at as u64, &desc)?;
+        crate::resource::want_level(texture, 0);
+        Some((texture, at, whole))
+    }
+
+    /// A list that samples `texture` (its draw's state, and the upload).
+    fn sampled(host: &crate::host::Host, texture: This) -> HostList {
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+        let list = host.new_list().unwrap();
+        crate::list::ensure_state(&list, texture, PIXEL_SHADER_RESOURCE);
+        upload_from(&list, texture, 0);
+        list.close();
+        list
+    }
+
+    /// Level 0 of `texture`'s host copy is what its memory holds now.
+    fn level0_is_the_titles(host: &crate::host::Host, texture: This, at: *mut u8, whole: usize) -> bool {
+        const COPY_SOURCE: u32 = 0x800;
+        let copy = crate::resource::host_copy(texture).unwrap();
+        let layout = crate::resource::texture_memory(texture)
+            .and_then(|(_, d)| crate::resource::texture_layout(&d).map(|t| t.planes[0].layout.clone()))
+            .unwrap();
+        let (pitch, rows) = (1024usize, 64usize);
+        let mut expected = vec![0u8; pitch * rows];
+        // SAFETY: the texture's memory.
+        let tiled = unsafe { std::slice::from_raw_parts(at, whole) };
+        layout.detile(tiled, 0, 0, &mut expected, pitch, pitch * rows).unwrap();
+        let back = host.read_back_buffer((pitch * rows) as u64).unwrap();
+        let list = host.new_list().unwrap();
+        crate::list::ensure_state(&list, texture, COPY_SOURCE);
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(98),
+                Width: 256,
+                Height: 256,
+                Depth: 1,
+                RowPitch: pitch as u32,
+            },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(&back) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: an open list, live resources; the mapping spans the buffer.
+        unsafe {
+            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            list.close();
+            host.execute(&[&list]);
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let same = std::slice::from_raw_parts(data.cast::<u8>(), pitch * rows) == expected.as_slice();
+            back.Unmap(0, None);
+            same
+        }
+    }
+
+    /// A list samples a texture whose host copy is up to date, and the
+    /// title then changes its bytes. Switch off: no claim, and the change
+    /// waits for a later list (today's path). Switch on: a claim, taken at
+    /// its submission, whose copy lands in that very submission.
+    #[test]
+    fn a_change_found_at_the_submission_lands_in_it_with_the_switch_only() {
+        let Some(host) = host() else { return };
+        let Some((texture, at, whole)) = placed() else { return };
+        let copy = crate::resource::host_copy(texture).unwrap();
+        let change = || {
+            // SAFETY: memory of the test's own (level 0 lies last).
+            unsafe { (whole - 4096..whole).for_each(|i| at.add(i).write(at.add(i).read() ^ 0x5a)) };
+        };
+        let first = sampled(host, texture);
+        host.execute(&[&first]);
+        let s = staging(texture, &copy, 0).unwrap();
+        assert!(s.uploaded.load(Relaxed) && !s.dirty.load(Relaxed));
+        assert!(level0_is_the_titles(host, texture, at, whole));
+
+        PRELUDE_IN_TEST.set(Some(false));
+        let off = sampled(host, texture);
+        assert_eq!(off.claimed(), 0, "no claim with the switch off");
+        change();
+        let before = PRELUDE_UPLOADS[0].load(Relaxed);
+        host.execute(&[&off]);
+        assert_eq!(PRELUDE_UPLOADS[0].load(Relaxed), before);
+        assert!(s.dirty.load(Relaxed), "found changed and left for a later list");
+        assert!(!level0_is_the_titles(host, texture, at, whole), "a frame late");
+        let catch_up = sampled(host, texture);
+        host.execute(&[&catch_up]);
+        assert!(!s.dirty.load(Relaxed) && level0_is_the_titles(host, texture, at, whole));
+
+        PRELUDE_IN_TEST.set(Some(true));
+        let on = sampled(host, texture);
+        let again = sampled(host, texture);
+        assert_eq!((on.claimed(), again.claimed()), (1, 1));
+        change();
+        host.execute(&[&on, &again]);
+        assert_eq!(PRELUDE_UPLOADS[0].load(Relaxed), before + 1, "one copy for two claims");
+        assert!(!s.dirty.load(Relaxed));
+        assert!(level0_is_the_titles(host, texture, at, whole), "in the same submission");
+        // Nothing changed: a claim with nothing to bring copies nothing.
+        let quiet = sampled(host, texture);
+        host.execute(&[&quiet]);
+        assert_eq!(PRELUDE_UPLOADS[0].load(Relaxed), before + 1);
+        PRELUDE_IN_TEST.set(None);
     }
 }
 
