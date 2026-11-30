@@ -443,7 +443,7 @@ mod tests {
         // The buffer starts full of the kind of garbage a stack buffer
         // holds — the first shape's trampoline would read it as the
         // object's table and fault on the word before it.
-        let mut buffer = [0x3000_0005_0_u64; 3];
+        let mut buffer = [0x0003_0000_0050_u64; 3];
         let back = f(&mut buffer, this, 7);
         assert_eq!(back, &raw mut buffer);
         assert_eq!(buffer, [7, this as u64, 8]);
