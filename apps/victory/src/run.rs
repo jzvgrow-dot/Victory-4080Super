@@ -39,12 +39,105 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+/// The host upscaler that serves the title, as selected at the start: what
+/// frame generation arms by on Series X ([`arm_framegen`]), and what the
+/// run's frame-generation line names.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Upscaler {
+    /// Streamline DLSS super resolution; `fg`: started with DLSS-G loaded.
+    Streamline { fg: bool },
+    /// NVIDIA DLSS through NGX directly.
+    Ngx,
+    /// AMD FSR.
+    Fsr,
+    /// None: the title's own upscaling, or the stock profile.
+    None,
+}
+
+#[cfg(windows)]
+impl Upscaler {
+    fn name(self) -> &'static str {
+        match self {
+            Upscaler::Streamline { fg: true } => "streamline-dlss-with-dlss-g",
+            Upscaler::Streamline { fg: false } => "streamline-dlss",
+            Upscaler::Ngx => "ngx-dlss",
+            Upscaler::Fsr => "fsr",
+            Upscaler::None => "none",
+        }
+    }
+}
+
+/// `VICTORY_FG_SERIES_X=1` (off by default): frame generation
+/// (`VICTORY_FRAMEGEN=1`) may run on Series X, armed by the upscaler that
+/// serves: only Streamline DLSS started with DLSS-G (a `fg-dlssg` build with
+/// a 4K DLSS profile, `VICTORY_DLSS_4K`, and the Streamline folder). Without
+/// it frame generation stays a Series S matter, as before.
+#[cfg(windows)]
+fn fg_series_x() -> bool {
+    std::env::var_os("VICTORY_FG_SERIES_X").is_some_and(|v| v == "1")
+}
+
+/// Whether frame generation asked for (`asked`) stays armed on `console`
+/// with `served` serving: on Series S as before; on Series X only with
+/// [`fg_series_x`] and Streamline DLSS started with DLSS-G. `None`: armed;
+/// `Some(why)`: not, and why.
+#[cfg(windows)]
+fn fg_unarmed(asked: bool, series_s: bool, allowed_on_x: bool, served: Upscaler) -> Option<&'static str> {
+    if !asked {
+        return Some("not asked for (VICTORY_FRAMEGEN)");
+    }
+    if series_s {
+        return None;
+    }
+    if !allowed_on_x {
+        return Some("Series X without VICTORY_FG_SERIES_X=1");
+    }
+    match served {
+        Upscaler::Streamline { fg: true } => None,
+        Upscaler::Streamline { fg: false } => Some("Streamline DLSS started without DLSS-G (not a fg-dlssg build)"),
+        Upscaler::Ngx => Some("NVIDIA DLSS serves through NGX, not Streamline: no DLSS-G"),
+        Upscaler::Fsr => Some("FSR serves the upscaling, not Streamline DLSS"),
+        Upscaler::None => Some("no host upscaler serves (a 4K DLSS profile, VICTORY_DLSS_4K, is needed)"),
+    }
+}
+
+/// Frame generation's state for the run, after the upscaler was selected:
+/// disarmed where [`fg_unarmed`] says so (before any swap chain), and one
+/// line saying armed or not, why, the upscaler that serves and the mode
+/// asked for. Generated frames are the provider's: our frame line counts
+/// the frames we present, one per frame rendered, never a generated one.
+#[cfg(windows)]
+fn arm_framegen(asked: bool, series_s: bool, served: Upscaler) -> bool {
+    let why = fg_unarmed(asked, series_s, fg_series_x(), served);
+    if asked && why.is_some() {
+        victory_hle::modules::fidelityfx::stop_framegen();
+    }
+    let provider = if cfg!(feature = "fg-dlssg") { "streamline-dlss-g" } else if cfg!(feature = "fg-ffx") { "amd-ffx" } else { "none" };
+    let mode = match std::env::var("VICTORY_MENU_FRAMEGEN").as_deref() {
+        _ if why.is_some() => "off",
+        Ok("0") => "off",
+        _ => "2x",
+    };
+    tracing::info!(
+        armed = why.is_none(),
+        why = why.unwrap_or("armed"),
+        console = if series_s { "series-s" } else { "series-x" },
+        upscaler = served.name(),
+        provider,
+        mode,
+        series_x_allowed = fg_series_x(),
+        "frame generation at the start (generated frames are never counted as rendered)"
+    );
+    why.is_none()
+}
+
 /// Selects the host upscaler for a 4K profile: NVIDIA DLSS when `dlss`
 /// (falling back to FSR, then to the stock profile, with the reason
 /// logged), else the AMD FSR provider supported by the host adapter.
-/// Whether one serves the title.
+/// Which one serves the title.
 #[cfg(windows)]
-fn host_upscaler(cfg: &victory_core::Config, preset: fsr_4k::FsrPreset, dlss: bool) -> Result<bool> {
+fn host_upscaler(cfg: &victory_core::Config, preset: fsr_4k::FsrPreset, dlss: bool) -> Result<Upscaler> {
     use victory_hle::modules::fidelityfx;
     if dlss {
         let logs = cfg.cache_subdir("ngx")?;
@@ -66,7 +159,7 @@ fn host_upscaler(cfg: &victory_core::Config, preset: fsr_4k::FsrPreset, dlss: bo
                             Err(error) => tracing::warn!(%error, "DLSS 4K: no FSR to fall back on"),
                         }
                     }
-                    return Ok(true);
+                    return Ok(Upscaler::Streamline { fg });
                 }
                 Err(error) => tracing::warn!(%error, "DLSS 4K: Streamline DLSS did not start"),
             }
@@ -80,22 +173,22 @@ fn host_upscaler(cfg: &victory_core::Config, preset: fsr_4k::FsrPreset, dlss: bo
                         Err(error) => tracing::warn!(%error, "DLSS 4K: no FSR to fall back on"),
                     }
                 }
-                return Ok(true);
+                return Ok(Upscaler::Ngx);
             }
             Err(error) => tracing::warn!(%error, "DLSS 4K: NVIDIA DLSS did not start"),
         }
         let Some(dir) = cfg.fidelityfx_dir.as_deref() else {
             tracing::warn!("DLSS 4K: no FSR folder either; the title's own upscaling runs");
-            return Ok(false);
+            return Ok(Upscaler::None);
         };
         return match fidelityfx::use_host_dir(dir) {
             Ok(version) => {
                 tracing::warn!(version, "DLSS 4K: AMD FSR upscales instead");
-                Ok(true)
+                Ok(Upscaler::Fsr)
             }
             Err(error) => {
                 tracing::warn!(%error, "DLSS 4K: FSR did not load either; the title's own upscaling runs");
-                Ok(false)
+                Ok(Upscaler::None)
             }
         };
     }
@@ -105,7 +198,7 @@ fn host_upscaler(cfg: &victory_core::Config, preset: fsr_4k::FsrPreset, dlss: bo
     fidelityfx::use_host_dir(dir)
         .map_err(anyhow::Error::msg)
         .with_context(|| format!("loading FSR from {}", dir.display()))?;
-    Ok(true)
+    Ok(Upscaler::Fsr)
 }
 
 #[cfg(windows)]
@@ -113,7 +206,7 @@ fn series_s_upscaler(
     cfg: &victory_core::Config,
     preset: fsr_4k::FsrPreset,
     dlss: bool,
-) -> Result<()> {
+) -> Result<Upscaler> {
     use victory_hle::modules::fidelityfx;
     let quality = u32::from(preset.mode());
     let fsr_dir = cfg.fidelityfx_dir.as_deref();
@@ -133,7 +226,7 @@ fn series_s_upscaler(
                     }
                 }
                 tracing::info!(preset = preset.name(), "Series S: DLSS selected");
-                return Ok(());
+                return Ok(Upscaler::Ngx);
             }
             Err(error) if fsr_dir.is_none() => {
                 return Err(anyhow::Error::msg(error).context("initializing DLSS for Series S"));
@@ -148,7 +241,7 @@ fn series_s_upscaler(
         .map_err(anyhow::Error::msg)
         .context("initializing FSR for Series S")?;
     tracing::info!(preset = preset.name(), version, "Series S: AMD FSR selected");
-    Ok(())
+    Ok(Upscaler::Fsr)
 }
 
 #[cfg(windows)]
@@ -179,8 +272,8 @@ pub fn run(
     let series_s_fsr = fsr_4k::FsrPreset::requested("VICTORY_FSR")?;
     let framegen = fidelityfx::framegen_requested();
     anyhow::ensure!(
-        !framegen || matches!(console, Console::SeriesS),
-        "VICTORY_FRAMEGEN requires Series S"
+        !framegen || matches!(console, Console::SeriesS) || fg_series_x(),
+        "VICTORY_FRAMEGEN requires Series S (on Series X: VICTORY_FG_SERIES_X=1, with Streamline DLSS serving a 4K DLSS profile)"
     );
     let series_s_preset = series_s_dlss.or(series_s_fsr);
     if series_s_preset.is_some() {
@@ -213,10 +306,12 @@ pub fn run(
     // when asked, else FSR) fill the 3840x2160 output; without a host
     // upscaler the stock profile runs.
     let mut profile = None;
+    let mut served = Upscaler::None;
     if let Some(preset) = dlss.or(fsr) {
         anyhow::ensure!(matches!(console, Console::SeriesX), "4K upscaling requires Series X mode");
         // Select the provider before the first lookup builds the import registry.
-        if host_upscaler(&cfg, preset, dlss.is_some())? {
+        served = host_upscaler(&cfg, preset, dlss.is_some())?;
+        if served != Upscaler::None {
             profile = Some(preset);
         }
     }
@@ -245,8 +340,10 @@ pub fn run(
                 );
             }
         }
-        series_s_upscaler(&cfg, preset, series_s_dlss.is_some())?;
+        served = series_s_upscaler(&cfg, preset, series_s_dlss.is_some())?;
     }
+    // Before any swap chain: frame generation armed by what serves.
+    let framegen = arm_framegen(framegen, matches!(console, Console::SeriesS), served);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -855,6 +952,29 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod framegen_arming_tests {
+    use super::{Upscaler, fg_unarmed};
+
+    #[test]
+    fn series_s_arms_as_before_whatever_serves() {
+        for served in [Upscaler::None, Upscaler::Fsr, Upscaler::Ngx] {
+            assert_eq!(fg_unarmed(true, true, false, served), None);
+        }
+        assert!(fg_unarmed(false, true, true, Upscaler::Ngx).is_some());
+    }
+
+    #[test]
+    fn series_x_arms_only_with_the_switch_and_streamline_with_dlss_g() {
+        assert_eq!(fg_unarmed(true, false, true, Upscaler::Streamline { fg: true }), None);
+        assert!(fg_unarmed(true, false, false, Upscaler::Streamline { fg: true }).is_some(), "without the switch");
+        for served in [Upscaler::Streamline { fg: false }, Upscaler::Ngx, Upscaler::Fsr, Upscaler::None] {
+            assert!(fg_unarmed(true, false, true, served).is_some(), "{served:?}");
+        }
+        assert!(fg_unarmed(false, false, true, Upscaler::Streamline { fg: true }).is_some(), "not asked for");
     }
 }
 

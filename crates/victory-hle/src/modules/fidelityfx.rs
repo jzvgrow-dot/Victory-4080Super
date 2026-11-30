@@ -263,7 +263,7 @@ mod streamline;
 
 use resource_states::{Binding, SetupError, with_resource_states};
 
-pub use victory_gpu::framegen::{requested as framegen_requested, set_dir as set_framegen_dir};
+pub use victory_gpu::framegen::{requested as framegen_requested, set_dir as set_framegen_dir, shut_down as stop_framegen};
 
 /// Select the best supported PC provider before the title's imports are bound.
 pub fn use_host_dir(dir: &Path) -> Result<&'static str, String> {
