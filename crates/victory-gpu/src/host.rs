@@ -9794,6 +9794,24 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
     spans
 }
 
+/// Whether [`Batch::refresh_front`]'s spans are brought up to date longest
+/// first (`VICTORY_REFRESH_LONGEST_FIRST=1`; off by default, which keeps the
+/// order of their first touch). The pass hands the next span to whichever
+/// thread is free, so a long span taken last runs alone at the end while
+/// the others wait for it; taken first, the short ones fill in around it.
+/// The spans are of different copies, so their order changes nothing but
+/// the time (Brief 81 Step 0: there was no sort by length).
+fn refresh_longest_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_LONGEST_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// `spans` (copy, from, to) longest first; of equal length, in the order
+/// they were.
+fn longest_first<T>(spans: &mut [(T, usize, usize)]) {
+    spans.sort_by_key(|s| std::cmp::Reverse(s.2.saturating_sub(s.1)));
+}
+
 /// Steps of a submission's lists from which [`Batch::refresh_front`] makes
 /// each list's part beside the submitting thread (renderer port #6).
 const WIDE_PLAN_STEPS: usize = 4096;
@@ -10001,6 +10019,20 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
         }
     }
     spans.into_iter().filter(|(_, s)| s.2).map(|(copy, (from, to, _))| (copy, from, to)).collect()
+}
+
+#[cfg(test)]
+mod longest_first_tests {
+    use super::longest_first;
+
+    /// `VICTORY_REFRESH_LONGEST_FIRST`: the order the pass takes the spans
+    /// in, pinned: longest first, ties in the order they came.
+    #[test]
+    fn spans_go_longest_first_and_ties_keep_their_order() {
+        let mut spans = [('a', 0, 10), ('b', 100, 200), ('c', 5, 15), ('d', 0, 4096), ('e', 50, 50), ('f', 7, 107)];
+        longest_first(&mut spans);
+        assert_eq!(spans.map(|s| s.0), ['d', 'b', 'f', 'a', 'c', 'e']);
+    }
 }
 
 #[cfg(test)]
@@ -10297,6 +10329,9 @@ impl Batch {
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        }
+        if refresh_longest_first() {
+            longest_first(&mut spans);
         }
         let ahead = spans.len() > 1;
         if ahead {
