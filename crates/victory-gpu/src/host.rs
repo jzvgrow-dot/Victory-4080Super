@@ -9290,6 +9290,9 @@ impl HostList {
         // The time and the bytes of the copies and fills, some 13,000 a
         // frame between 20,000 refreshes: summed here and added once.
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
+        // This pass's writes to title memory, for the heap-sync floor:
+        // raised once, after the loop, if any step touched a shader heap.
+        let mut prep = crate::port_journal::PrepWrites::default();
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
@@ -9307,11 +9310,10 @@ impl HostList {
                     batch.title_written(TitleWrite::Copy, dst, len);
                     crate::port::copied(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
-                    // Raise the heap-sync floor *after* the copy lands in
-                    // title memory so any round satisfying it sees the bytes.
-                    if crate::descriptor::in_shader_heap(dst, len) {
-                        crate::port_journal::prep_wrote();
-                    }
+                    // Note the copy for the heap-sync floor: it is raised
+                    // after the loop, once the pass's bytes are in title
+                    // memory, so any round satisfying it sees the bytes.
+                    prep.range(dst, len);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -9346,10 +9348,10 @@ impl HostList {
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
-                    // Raise the floor after `prepare` wrote title memory (non-free
-                    // placed copies land via GPU copy-back and raise the floor there).
-                    if free && crate::descriptor::in_shader_heap(p.dst, p.len) {
-                        crate::port_journal::prep_wrote();
+                    // Note it for the floor, raised after the loop (non-free
+                    // placed copies land via GPU copy-back and note it there).
+                    if free {
+                        prep.range(p.dst, p.len);
                     }
                     (started, p.len)
                 }
@@ -9367,13 +9369,12 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
                     batch.title_written(TitleWrite::Deferred, dst, len);
-                    // The destination can alias a heap's descriptor records.
-                    crate::port_journal::prep_wrote();
                     let _step = crate::timeline::span("a step of ours");
                     copy_raw_title(dst, src, len);
                     // The destination can alias a heap's descriptor records;
-                    // raise the floor after the bytes are in title memory.
-                    crate::port_journal::prep_wrote();
+                    // note it for the floor, raised after the loop once the
+                    // bytes are in title memory.
+                    prep.range(dst, len);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
@@ -9431,6 +9432,7 @@ impl HostList {
             us += started.elapsed();
             bytes += copied as u64;
         }
+        prep.finish();
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]

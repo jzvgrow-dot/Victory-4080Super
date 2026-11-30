@@ -73,6 +73,37 @@ pub(crate) fn prep_wrote() {
     STATS[PREP_WRITES].fetch_add(1, Relaxed);
 }
 
+/// One preparation pass's writes to title memory, gathered before the
+/// floor is raised: a step's destination is tested against the shader
+/// heaps as it runs ([`PrepWrites::range`]), and
+/// [`PrepWrites::finish`] raises [`PREP_FLOOR`] at most once for the
+/// whole pass, after the pass's bytes are in title memory. This replaces
+/// raising the floor (a locked round-mark call) at every step that might
+/// have touched a heap, and it stops steps whose destinations never
+/// touch a heap from forcing later submissions to wait for a later
+/// round at all.
+#[derive(Default)]
+pub(crate) struct PrepWrites {
+    dirty: bool,
+}
+
+impl PrepWrites {
+    /// A step wrote, or is about to write, `len` bytes at `at`.
+    pub(crate) fn range(&mut self, at: usize, len: usize) {
+        if !self.dirty && len != 0 {
+            self.dirty = crate::descriptor::in_shader_heap(at, len);
+        }
+    }
+
+    /// The pass's bytes are in title memory: raise the floor once if any
+    /// of them touched a shader heap.
+    pub(crate) fn finish(&mut self) {
+        if std::mem::take(&mut self.dirty) {
+            prep_wrote();
+        }
+    }
+}
+
 /// The round the submission about to be prepared needs ([`mark`], at least
 /// [`PREP_FLOOR`]); 0 if none is known (or the switch is off).
 pub(crate) fn needed() -> u64 {
