@@ -665,6 +665,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::info!(workers = started, "dstorage: workers");
+        #[cfg(feature = "diagnostics")]
+        WORKERS.store(started as u64, Ordering::Relaxed);
     });
     Some(scheduler)
 }
@@ -885,6 +887,85 @@ pub(crate) mod stream_log {
     }
 }
 
+/// Bursts, window by window (Data Pack 7 1b; diagnostics builds): requests
+/// enqueued, the most reads waiting at a submission, submit-to-start waits
+/// by kind (A: a plain destination; P: a page list) in buckets, and the
+/// workers free at each start that left reads waiting. Read and reset by
+/// the 5 s summary; counted only, nothing changes.
+#[cfg(feature = "diagnostics")]
+mod burst {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Upper bounds of the wait buckets, ms (the last is open).
+    pub(super) const BOUNDS: [u64; 6] = [100, 500, 1_000, 5_000, 10_000, u64::MAX];
+    const NAMES: [&str; 6] = ["<100 ms", "<500 ms", "<1 s", "<5 s", "<10 s", ">=10 s"];
+
+    static WAITS: [[AtomicU64; 6]; 2] = [const { [const { AtomicU64::new(0) }; 6] }; 2];
+    static ENQUEUED: AtomicU64 = AtomicU64::new(0);
+    static PEAK: AtomicU64 = AtomicU64::new(0);
+    /// Starts that left reads waiting, and the workers free at them.
+    static FREE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// The most workers free at one of those starts.
+    static FREE_MOST: AtomicU64 = AtomicU64::new(0);
+    /// Workers that went to sleep with reads waiting (the start declined).
+    static ASLEEP: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn bucket(ms: u64) -> usize {
+        BOUNDS.iter().position(|&b| ms < b).unwrap_or(BOUNDS.len() - 1)
+    }
+
+    pub(super) fn enqueued() {
+        ENQUEUED.fetch_add(1, Relaxed);
+    }
+
+    /// Reads waiting after a submission.
+    pub(super) fn backlog(waiting: usize) {
+        PEAK.fetch_max(waiting as u64, Relaxed);
+    }
+
+    /// A read started after waiting `ms` since its submission.
+    pub(super) fn waited(pages: bool, ms: u64) {
+        WAITS[usize::from(pages)][bucket(ms)].fetch_add(1, Relaxed);
+    }
+
+    /// A start that left `waiting` reads waiting with `free` workers free.
+    pub(super) fn started(waiting: usize, free: usize) {
+        if waiting > 0 {
+            FREE[0].fetch_add(1, Relaxed);
+            FREE[1].fetch_add(free as u64, Relaxed);
+            FREE_MOST.fetch_max(free as u64, Relaxed);
+        }
+    }
+
+    pub(super) fn asleep() {
+        ASLEEP.fetch_add(1, Relaxed);
+    }
+
+    /// The window's line, and a new window.
+    pub(super) fn line(workers: usize) -> String {
+        let take = |a: &AtomicU64| a.swap(0, Relaxed);
+        let kind = |k: usize| {
+            let n: Vec<u64> = WAITS[k].iter().map(take).collect();
+            NAMES.iter().zip(&n).map(|(name, n)| format!("{name} {n}")).collect::<Vec<_>>().join(", ")
+        };
+        let (a, p) = (kind(0), kind(1));
+        let (starts, free) = (take(&FREE[0]), take(&FREE[1]));
+        format!(
+            "enqueued {}, most reads waiting at a submission {}; submit-to-start waits A: {a}; P: {p}; starts that left reads waiting {starts}, \
+             free workers at them mean {:.1} most {} of {workers}; workers asleep with reads waiting {}",
+            take(&ENQUEUED),
+            take(&PEAK),
+            free as f64 / starts.max(1) as f64,
+            take(&FREE_MOST),
+            take(&ASLEEP),
+        )
+    }
+}
+
+/// Workers started ([`scheduler`]), for the burst line.
+#[cfg(feature = "diagnostics")]
+static WORKERS: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     /// When this worker last finished a request (Brief 73): the gap
     /// between that finish and this worker's next start separates a
@@ -899,9 +980,22 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
+            #[cfg(feature = "diagnostics")]
+            if lanes.lanes.values().any(|l| !l.reads.is_empty()) {
+                burst::asleep();
+            }
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        #[cfg(feature = "diagnostics")]
+        {
+            let waiting: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
+            let running: usize = lanes.lanes.values().map(|l| l.running.len()).sum();
+            burst::started(waiting, (WORKERS.load(Ordering::Relaxed) as usize).saturating_sub(running));
+            if let Some(submitted) = job.note.submitted {
+                burst::waited(job.request.options & PAGE_DESTINATION != 0, submitted.elapsed().as_millis() as u64);
+            }
+        }
         // Brief 73 occupancy stamp: a submit-to-start wait over a
         // second, with the occupancy read from the guard still held.
         if stream_log::on() {
@@ -986,6 +1080,12 @@ impl Lanes {
                 waiting,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
+            );
+            #[cfg(feature = "diagnostics")]
+            tracing::info!(
+                "dstorage: bursts in the last {:.1} s: {}",
+                elapsed.as_secs_f64(),
+                burst::line(WORKERS.load(Ordering::Relaxed) as usize)
             );
             self.short_held += memory_source_short;
             if memory_source_short > 0 && info_due(&mut self.short_told, std::time::Instant::now()) {
@@ -1089,6 +1189,8 @@ impl Lanes {
             }
         }
         lane.flush();
+        #[cfg(feature = "diagnostics")]
+        burst::backlog(self.lanes.values().map(|l| l.reads.len()).sum());
     }
 }
 
@@ -1263,7 +1365,8 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() {
+        // (Diagnostics builds: the burst line's waits, Data Pack 7 1b.)
+        if trace() > 0 || stream_log::on() || cfg!(feature = "diagnostics") {
             self.submitted = Some(std::time::Instant::now());
         }
         if trace() > 0 {
@@ -1524,6 +1627,10 @@ fn queue(this: QueueRef, mut command: Command) {
         && let Command::Read(read) = &mut command
     {
         read.note.admitted = Some(std::time::Instant::now());
+    }
+    #[cfg(feature = "diagnostics")]
+    if matches!(command, Command::Read(_)) {
+        burst::enqueued();
     }
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
@@ -2364,6 +2471,24 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// Data Pack 7 1b: the wait buckets' bounds, and a window's line says
+    /// what came in it and starts a new one. (One test reads and resets
+    /// the counters: other tests' requests may add to them meanwhile, so
+    /// only what this one put in is checked, as at least.)
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_burst_line_buckets_waits_and_resets() {
+        assert_eq!([0, 99, 100, 499, 999, 1_000, 4_999, 9_999, 10_000, u64::MAX].map(burst::bucket), [0, 0, 1, 1, 2, 3, 3, 4, 5, 5]);
+        burst::waited(true, 12_000);
+        burst::started(3, 5);
+        burst::started(0, 31);
+        let line = burst::line(32);
+        assert!(line.contains("P: <100 ms") && line.contains("of 32"), "{line}");
+        let p = line.split("P: ").nth(1).unwrap();
+        let ten: u64 = p.split(">=10 s ").nth(1).unwrap().split(';').next().unwrap().trim().parse().unwrap();
+        assert!(ten >= 1, "{line}");
+    }
     use crate::modules::xgameruntime::method;
 
     #[test]

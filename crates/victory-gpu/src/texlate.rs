@@ -228,9 +228,75 @@ pub(crate) fn line() -> String {
     parts.join("; ")
 }
 
+/// The kinds the window line reports (Data Pack 7 1b): the slot written to
+/// shown, after waiting for its memory or not, and an upload to the slot
+/// showing it.
+#[cfg(feature = "diagnostics")]
+const WINDOWED: [(Kind, &str); 5] = [
+    (Kind::Ready, "ready"),
+    (Kind::Waited, "waited"),
+    (Kind::New, "new"),
+    (Kind::Sharper, "sharper"),
+    (Kind::Full, "whole"),
+];
+
+/// Counts and sums at the last [`window_line`].
+#[cfg(feature = "diagnostics")]
+static LAST: std::sync::Mutex<Option<([[u64; BOUNDS.len()]; KINDS], [u64; KINDS])>> = std::sync::Mutex::new(None);
+
+/// What of `counts` and `sum` is new since `last`: per kind, how many, the
+/// mean, and under which bound nine tenths of them were.
+#[cfg(any(test, feature = "diagnostics"))]
+fn window(counts: &[u64], sum: u64, last: Option<(&[u64], u64)>) -> (u64, f64, String) {
+    let new: Vec<u64> = match last {
+        Some((was, _)) => counts.iter().zip(was).map(|(n, w)| n.saturating_sub(*w)).collect(),
+        None => counts.to_vec(),
+    };
+    let sum = sum.saturating_sub(last.map_or(0, |l| l.1));
+    let n: u64 = new.iter().sum();
+    (n, sum as f64 / n.max(1) as f64, under(&new, 0.9))
+}
+
+/// Textures shown since the last call (the reporting window; the first
+/// call: since the start), per kind of [`WINDOWED`]: count, mean and nine
+/// tenths. Burst time, window by window; the title's requests carry no
+/// area or scene of their own to report it by.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_line() -> String {
+    let counts: [[u64; BOUNDS.len()]; KINDS] = std::array::from_fn(|k| std::array::from_fn(|b| COUNTS[k][b].load(Relaxed)));
+    let sums: [u64; KINDS] = std::array::from_fn(|k| SUMS[k].load(Relaxed));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let parts: Vec<String> = WINDOWED
+        .iter()
+        .map(|&(kind, name)| {
+            let k = kind as usize;
+            let (n, mean, p90) = window(&counts[k], sums[k], last.as_ref().map(|(c, s)| (&c[k][..], s[k])));
+            format!("{name} {n}, mean {mean:.0} ms, 90% {p90}")
+        })
+        .collect();
+    *last = Some((counts, sums));
+    parts.join("; ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_is_what_came_since_the_last() {
+        let mut counts = [0u64; 16];
+        counts[1] = 5; // under 33 ms
+        counts[9] = 5; // under 4 s
+        let (n, mean, p90) = window(&counts, 5 * 20 + 5 * 3000, None);
+        assert_eq!((n, mean as u64, p90.as_str()), (10, 1510, "<4000 ms"));
+        let was = counts;
+        counts[1] += 9;
+        counts[3] += 1; // under 100 ms
+        let (n, mean, p90) = window(&counts, 5 * 20 + 5 * 3000 + 9 * 20 + 90, Some((&was, 5 * 20 + 5 * 3000)));
+        assert_eq!((n, mean as u64, p90.as_str()), (10, 27, "<33 ms"));
+        let (n, _, p90) = window(&counts, 0, Some((&counts, 0)));
+        assert_eq!((n, p90.as_str()), (0, "-"));
+    }
 
     #[test]
     fn shares_by_bucket() {

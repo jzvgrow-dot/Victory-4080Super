@@ -11423,6 +11423,8 @@ impl Meter {
                     crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
                 );
                 tracing::info!("textures shown, since the start (crate::texlate): {}", crate::texlate::line());
+                #[cfg(feature = "diagnostics")]
+                tracing::info!("textures shown since the last of these lines, about 5 s (crate::texlate, by window): {}", crate::texlate::window_line());
                 if let Some(line) = crate::texstore::line() {
                     tracing::info!("{line}");
                 }
