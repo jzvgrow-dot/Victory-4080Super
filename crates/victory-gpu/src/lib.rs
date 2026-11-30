@@ -158,6 +158,8 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod gpuro;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
@@ -192,6 +194,15 @@ pub fn frames_begun() -> u64 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+
+/// The title reserved or committed `[at, at + size)` asking for `protect`
+/// (its own, console bits and all; `crate::gpuro`): with
+/// `VICTORY_GPURO_SPLIT=1`, memory the GPU only reads is cut from the
+/// shaders' declared writes. Nothing without the switch.
+#[cfg(windows)]
+pub fn title_memory_protection(at: usize, size: usize, protect: u32) {
+    gpuro::noted(at, size, protect);
+}
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_placeholder, title_memory_reading,

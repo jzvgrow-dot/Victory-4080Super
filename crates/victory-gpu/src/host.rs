@@ -11425,6 +11425,14 @@ impl Meter {
                 tracing::info!("textures shown, since the start (crate::texlate): {}", crate::texlate::line());
                 #[cfg(feature = "diagnostics")]
                 tracing::info!("textures shown since the last of these lines, about 5 s (crate::texlate, by window): {}", crate::texlate::window_line());
+                #[cfg(feature = "diagnostics")]
+                if crate::gpuro::on() {
+                    tracing::info!(
+                        ranges = crate::gpuro::TRIMMED[0].load(Ordering::Relaxed),
+                        mb = crate::gpuro::TRIMMED[1].load(Ordering::Relaxed) >> 20,
+                        "declared GPU writes cut as memory the GPU only reads (VICTORY_GPURO_SPLIT), since the start, repeats included"
+                    );
+                }
                 if let Some(line) = crate::texstore::line() {
                     tracing::info!("{line}");
                 }

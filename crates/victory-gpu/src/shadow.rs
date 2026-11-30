@@ -4446,8 +4446,26 @@ impl Shadow {
     }
 
     /// The declaration [`Shadow::gpu_writes`] and
-    /// [`Shadow::gpu_writes_marked`] share.
+    /// [`Shadow::gpu_writes_marked`] share: of the parts the GPU may write
+    /// (`crate::gpuro`, `VICTORY_GPURO_SPLIT`; all of it without the switch).
+    /// A declaration all of whose memory the GPU only reads declares
+    /// nothing, and leaves [`Shadow::written`] as it was.
     fn declare_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if crate::gpuro::any() {
+            let len = len.min(self.left(address));
+            let parts = crate::gpuro::writable(address as usize, len as usize);
+            if parts != [(address as usize, len as usize)] {
+                for (at, n) in parts {
+                    self.declare_part(list, at as u64, n as u64);
+                }
+                return;
+            }
+        }
+        self.declare_part(list, address, len);
+    }
+
+    /// [`Shadow::declare_writes`] of a part the GPU may write.
+    fn declare_part(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -4483,6 +4501,19 @@ impl Shadow {
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.place.is_some() {
             return;
+        }
+        // Of the parts the GPU may write (`crate::gpuro`): every declaration
+        // comes here at submission, those of the views shaders pick by index
+        // too (`crate::picked`), which [`Shadow::declare_writes`] does not
+        // see. (A part is all writable: it comes back here whole.)
+        if crate::gpuro::any() {
+            let parts = crate::gpuro::writable(address, len);
+            if parts != [(address, len)] {
+                for (at, n) in parts {
+                    self.writing(at, n);
+                }
+                return;
+            }
         }
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());

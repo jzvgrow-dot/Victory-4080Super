@@ -3905,6 +3905,9 @@ pub fn title_memory_freed(at: usize, len: usize) {
     };
     forget_views(first, freed_end);
     forget_placeholders(first, freed_end);
+    // (Whole blocks: a neighbour's read-only part is forgotten with them,
+    // which only costs it its cut.)
+    crate::gpuro::forgotten(first * BLOCK, (freed_end - first) * BLOCK);
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];

@@ -114,7 +114,11 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. What it
+            // asks for there stands for that part (`victory_gpu::gpuro`).
+            if !base.is_null() {
+                victory_gpu::title_memory_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -193,6 +197,9 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    if !at.is_null() {
+        victory_gpu::title_memory_protection(at as usize, size, asked);
+    }
     // A refusal is recorded at the address the title asked for (`base`),
     // not at the null it got back, so the commit-frontier readout finds
     // the refusal in the block it belongs to (Brief 59 gap 2). On success
@@ -500,6 +507,10 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(base as usize, total as u64);
             victory_gpu::title_memory_allocated(base as usize, total);
+            // Read-write for both processors, whatever was there before
+            // (`victory_gpu::gpuro`: XMemAlloc's attributes say nothing of
+            // the GPU, so it may write all of it).
+            victory_gpu::title_memory_protection(base as usize, total, PAGE_READWRITE);
             // SAFETY: `total >= PAGE + size`, `HEADER <= PAGE`.
             let user = unsafe {
                 let user = base.add(PAGE);
