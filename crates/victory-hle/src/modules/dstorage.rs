@@ -839,53 +839,49 @@ pub(crate) mod stream_log {
         ));
     }
 
-    /// One `W` line (Brief 73): a request that waited over a second
-    /// between submit and start, with the scheduler's occupancy read from
-    /// the lanes guard at the start. A pure formatter so the field order
-    /// is pinned by a unit test.
-    pub(super) fn wait_line(
-        seq: u64,
-        lane: u64,
-        class: usize,
-        wait_ms: u64,
-        running: usize,
-        waiting: usize,
-        staged: u64,
-        staging: u64,
-        refused: u64,
-        starved: bool,
-        gap_ms: u64,
-    ) -> String {
+    /// The scheduler's occupancy at one start (Brief 73): a request
+    /// that waited over a second between submit and start, and what the
+    /// lanes guard showed at that start.
+    pub(super) struct Occupancy {
+        pub seq: u64,
+        pub lane: u64,
+        pub class: usize,
+        pub wait_ms: u64,
+        pub running: usize,
+        pub waiting: usize,
+        pub staged: u64,
+        pub staging: u64,
+        pub refused: u64,
+        pub starved: bool,
+        pub gap_ms: u64,
+    }
+
+    /// Renders one `W` line from an occupancy snapshot. A pure
+    /// formatter so the field order is pinned by a unit test.
+    pub(super) fn wait_line(o: &Occupancy) -> String {
         format!(
-            "W\t{seq}\t{lane}\t{class}\t{wait_ms}\t{running}\t{waiting}\t{staged}\t{staging}\t{refused}\t{}\t{gap_ms}",
-            starved as u8
+            "W\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            o.seq,
+            o.lane,
+            o.class,
+            o.wait_ms,
+            o.running,
+            o.waiting,
+            o.staged,
+            o.staging,
+            o.refused,
+            o.starved as u8,
+            o.gap_ms
         )
     }
 
     /// Emits the `W` line for a long submit-to-start wait; a no-op
     /// unless the stream log is on.
-    pub(super) fn waited(
-        job: &Job,
-        class: usize,
-        wait_ms: u64,
-        running: usize,
-        waiting: usize,
-        staged: u64,
-        staging: u64,
-        refused: u64,
-        starved: bool,
-        gap_ms: u64,
-    ) {
+    pub(super) fn waited(o: &Occupancy) {
         if !on() {
             return;
         }
-        line(format_args!(
-            "{}",
-            wait_line(
-                job.seq, job.lane, class, wait_ms, running, waiting, staged, staging, refused,
-                starved, gap_ms
-            )
-        ));
+        line(format_args!("{}", wait_line(o)));
     }
 }
 
@@ -909,28 +905,23 @@ fn work(scheduler: &'static Scheduler) {
         // Brief 73 occupancy stamp: a submit-to-start wait over a
         // second, with the occupancy read from the guard still held.
         if stream_log::on() {
-            if let Some(submitted) = job.note.submitted {
-                let wait_ms = submitted.elapsed().as_millis() as u64;
-                if wait_ms > 1_000 {
-                    let class = lanes.lanes.get(&job.lane).map_or(0, |l| l.class);
-                    let running: usize = lanes.lanes.values().map(|l| l.running.len()).sum();
-                    let waiting: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
-                    let gap_ms = LAST_FINISH
+            let wait_ms = job.note.submitted.map_or(0, |t| t.elapsed().as_millis() as u64);
+            if wait_ms > 1_000 {
+                stream_log::waited(&stream_log::Occupancy {
+                    seq: job.seq,
+                    lane: job.lane,
+                    class: lanes.lanes.get(&job.lane).map_or(0, |l| l.class),
+                    wait_ms,
+                    running: lanes.lanes.values().map(|l| l.running.len()).sum(),
+                    waiting: lanes.lanes.values().map(|l| l.reads.len()).sum(),
+                    staged: lanes.staged,
+                    staging: lanes.staging,
+                    refused: lanes.refused,
+                    starved: lanes.starved,
+                    gap_ms: LAST_FINISH
                         .with(|f| f.get())
-                        .map_or(0, |t| t.elapsed().as_millis() as u64);
-                    stream_log::waited(
-                        &job,
-                        class,
-                        wait_ms,
-                        running,
-                        waiting,
-                        lanes.staged,
-                        lanes.staging,
-                        lanes.refused,
-                        lanes.starved,
-                        gap_ms,
-                    );
-                }
+                        .map_or(0, |t| t.elapsed().as_millis() as u64),
+                });
             }
         }
         drop(lanes);
@@ -2303,9 +2294,33 @@ mod tests {
 
     #[test]
     fn wait_line_renders_every_occupancy_field() {
-        let line = stream_log::wait_line(7, 3, 1, 1_500, 5, 42, 1_024, 33_554_432, 2, true, 250);
+        let line = stream_log::wait_line(&stream_log::Occupancy {
+            seq: 7,
+            lane: 3,
+            class: 1,
+            wait_ms: 1_500,
+            running: 5,
+            waiting: 42,
+            staged: 1_024,
+            staging: 33_554_432,
+            refused: 2,
+            starved: true,
+            gap_ms: 250,
+        });
         assert_eq!(line, "W\t7\t3\t1\t1500\t5\t42\t1024\t33554432\t2\t1\t250");
-        let line = stream_log::wait_line(8, 3, 0, 1_001, 0, 1, 0, 33_554_432, 0, false, 0);
+        let line = stream_log::wait_line(&stream_log::Occupancy {
+            seq: 8,
+            lane: 3,
+            class: 0,
+            wait_ms: 1_001,
+            running: 0,
+            waiting: 1,
+            staged: 0,
+            staging: 33_554_432,
+            refused: 0,
+            starved: false,
+            gap_ms: 0,
+        });
         assert_eq!(line, "W\t8\t3\t0\t1001\t0\t1\t0\t33554432\t0\t0\t0");
     }
 
