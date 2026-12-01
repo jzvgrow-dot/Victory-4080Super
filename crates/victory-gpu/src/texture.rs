@@ -2569,6 +2569,12 @@ mod prelude_upload_tests {
         };
         let first = sampled(host, texture);
         host.execute(&[&first]);
+        // A first submission's note is taken before its own check, and the
+        // check detiles a fresh staging behind the note: the staging stands
+        // uploaded and dirty until a second list uploads once more and its
+        // check finds nothing new. That settled state is the baseline.
+        let settling = sampled(host, texture);
+        host.execute(&[&settling]);
         let s = staging(texture, &copy, 0).unwrap();
         assert!(s.uploaded.load(Relaxed) && !s.dirty.load(Relaxed));
         assert!(level0_is_the_titles(host, texture, at, whole));
