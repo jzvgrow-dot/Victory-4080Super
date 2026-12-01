@@ -1207,8 +1207,12 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 
 /// The microseconds of `COPY_BACK[0]`, split by the site that charged
 /// them (Brief 80 Step 0): [0] the relay thread's landing in
-/// `relay_land`, [1] the submit lane's `settle`, [2] `settle_stale`.
-/// The aggregate alone mixes threads and cannot say how much copying
+/// `relay_land`, [1] the submit lane's `settle` (`settle_stale` copies
+/// back through it, so its time is here), [2] `Host::submit`'s own copy-back
+/// of a submission executed in place (`Host::execute`, not late: the lists
+/// `crate::queue` runs at once, and every submission while late is off).
+/// Site [2] was labelled `settle_stale` until Data Pack 8; it never was in
+/// it. The aggregate alone mixes threads and cannot say how much copying
 /// back sits on the submit lane; the three sites sum to it.
 static COPY_BACK_SITE: [std::sync::atomic::AtomicU64; 3] = [
     std::sync::atomic::AtomicU64::new(0),
@@ -7813,6 +7817,7 @@ impl Host {
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
+        // Site [2]: this submission's own copy-back, executed in place.
         { let spent = copying.elapsed().as_micros() as u64; COPY_BACK[0].fetch_add(spent, Ordering::Relaxed); COPY_BACK_SITE[2].fetch_add(spent, Ordering::Relaxed); }
         let mut texture_scratch = crate::texback::Scratch::default();
         for list in runs {
@@ -11469,7 +11474,7 @@ impl Meter {
             let [back_ms, back_mb] = [0, 1].map(|i| {
                 COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
             });
-            let [back_relay_ms, back_settle_ms, back_stale_ms] = [0, 1, 2].map(|i| {
+            let [back_relay_ms, back_settle_ms, back_in_place_ms] = [0, 1, 2].map(|i| {
                 COPY_BACK_SITE[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames
             });
             let dropped = crate::draw::take_dropped() as f64 / frames;
@@ -11524,11 +11529,11 @@ impl Meter {
                     );
                 }
             }
-            if back_relay_ms + back_settle_ms + back_stale_ms > 0.0 {
+            if back_relay_ms + back_settle_ms + back_in_place_ms > 0.0 {
                 tracing::info!(
                     "copying back per frame by the site that charged it (Brief 80 Step 0): {back_relay_ms:.1} ms landing on the relay thread, \
-                     {back_settle_ms:.1} ms in settle on the submit lane, {back_stale_ms:.1} ms in settle_stale; the three sum to the \
-                     frame line's copying back ({back_ms:.1} ms)"
+                     {back_settle_ms:.1} ms in settle on the submit lane, {back_in_place_ms:.1} ms in submit's own copy-back of submissions \
+                     executed in place; the three sum to the frame line's copying back ({back_ms:.1} ms)"
                 );
             }
             {
