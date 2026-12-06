@@ -148,6 +148,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+pub(crate) mod submission;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;

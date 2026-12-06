@@ -177,6 +177,10 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// How often each slot's kept resource changed: a recording that
+    /// already holds a slot's resource (same epoch, same resource) need
+    /// not take the slot's lock again (`VICTORY_KEEP_PER_LIST`).
+    keep_epochs: Box<[std::sync::atomic::AtomicU64]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, DynamicBits)>,
@@ -2164,6 +2168,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            keep_epochs: (0..count + extra).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             next: Mutex::new((0, DynamicBits::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2276,6 +2281,10 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// `len` in the last word are set, so word scans stop there.
 struct DynamicBits {
     words: Vec<u64>,
+    /// The second level (`VICTORY_SLOTS_BITMAP`): a bit per word, set
+    /// while the word is wholly taken, so a search can skip full words
+    /// without reading them. Kept in step with `words` either way.
+    full: Vec<u64>,
     len: usize,
 }
 
@@ -2285,7 +2294,23 @@ impl DynamicBits {
         if !len.is_multiple_of(64) {
             *words.last_mut().unwrap() = !0 << (len % 64);
         }
-        Self { words, len }
+        let mut bits = Self { full: vec![0; words.len().div_ceil(64)], words, len };
+        for w in 0..bits.words.len() {
+            bits.sync_full(w);
+        }
+        bits
+    }
+
+    fn sync_full(&mut self, w: usize) {
+        if self.words[w] == u64::MAX {
+            self.full[w / 64] |= 1u64 << (w % 64);
+        } else {
+            self.full[w / 64] &= !(1u64 << (w % 64));
+        }
+    }
+
+    fn word_full(&self, w: usize) -> bool {
+        crate::submission::slots_bitmap() && self.full[w / 64] >> (w % 64) & 1 == 1
     }
 
     fn len(&self) -> usize {
@@ -2314,6 +2339,11 @@ impl DynamicBits {
         for w in start / 64..=(end - 1) / 64 {
             let lo = start.max(w * 64);
             let hi = end.min(w * 64 + 64);
+            // A wholly taken word inside the range holds no run.
+            if lo == w * 64 && hi == lo + 64 && self.word_full(w) {
+                run = 0;
+                continue;
+            }
             let mask = (!0u64 << (lo % 64)) & if hi.is_multiple_of(64) { !0u64 } else { (1u64 << (hi % 64)) - 1 };
             let mut rest = (!self.words[w] & mask) >> (lo % 64);
             let mut at = lo;
@@ -2355,6 +2385,7 @@ impl DynamicBits {
             let hi = end.min(w * 64 + 64);
             let mask = (!0u64 << (lo % 64)) & if hi.is_multiple_of(64) { !0u64 } else { (1u64 << (hi % 64)) - 1 };
             self.words[w] |= mask;
+            self.sync_full(w);
         }
     }
 
@@ -2371,6 +2402,7 @@ impl DynamicBits {
             let mask = (!0u64 << (lo % 64)) & if hi.is_multiple_of(64) { !0u64 } else { (1u64 << (hi % 64)) - 1 };
             given += (self.words[w] & mask).count_ones();
             self.words[w] &= !mask;
+            self.sync_full(w);
         }
         given
     }
@@ -3627,6 +3659,7 @@ impl HostHeap {
             if views.recording != recording {
                 views.recording = recording;
                 views.made.clear();
+                views.kept_slots.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
@@ -3657,8 +3690,26 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_view_metadata(index, made.stride_word, made.address);
-            self.keep(index, made.kept.clone());
-            Some(made.listed)
+            let listed = made.listed;
+            // Held once per recording list: while this recording already
+            // held this slot's resource and no other path changed what
+            // the slot keeps since (its epoch stands), the slot's lock
+            // and the reference count are left alone.
+            let keep_per_list = crate::submission::on_or("VICTORY_KEEP_PER_LIST", true);
+            let raw = made.kept.as_ref().map_or(0, |r| {
+                use windows::core::Interface;
+                r.as_raw() as usize
+            });
+            let epoch = self.keep_epochs.get(index as usize).map_or(0, |e| e.load(std::sync::atomic::Ordering::Relaxed));
+            let key = (std::ptr::from_ref(self) as usize, index);
+            if keep_per_list && views.kept_slots.get(&key) == Some(&(raw, epoch)) {
+                crate::submission::count(crate::submission::counter::KEEP_PER_LIST_SKIPS);
+            } else {
+                self.keep(index, made.kept.clone());
+                let epoch = self.keep_epochs.get(index as usize).map_or(0, |e| e.load(std::sync::atomic::Ordering::Relaxed));
+                views.kept_slots.insert(key, (raw, epoch));
+            }
+            Some(listed)
         })
     }
 
@@ -3728,6 +3779,9 @@ impl HostHeap {
             }
             std::mem::replace(&mut *slot, resource)
         };
+        if let Some(epoch) = self.keep_epochs.get(index as usize) {
+            epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
@@ -4057,6 +4111,15 @@ impl HostHeap {
         let stamp = self.tabled_stamp(index) & !TABLED_READ;
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         stamp != 0 && now.wrapping_sub(stamp) & !TABLED_READ <= COPIED_FRAMES
+    }
+
+    /// Whether a draw of frame `frame` already read title slot `index`
+    /// through a table: a write into it now is made at once when
+    /// `VICTORY_TABLE_WRITES` is on, instead of waiting out the grace a
+    /// waiting slot gets (a frame's blink is a slot made a frame late).
+    pub(crate) fn tabled_read_now(&self, index: u32, frame: u64) -> bool {
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        self.tabled_stamp(index) == now | TABLED_READ
     }
 
     /// New records the title copied into slots `slots` in `frame` wait for
@@ -7736,6 +7799,11 @@ struct ListViews {
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// What this recording last held for a heap slot, and the slot's
+    /// keep epoch then: while both stand, the slot's lock is not taken
+    /// again for the same resource (`VICTORY_KEEP_PER_LIST=0`: always
+    /// taken, as before). Keyed by heap identity and slot.
+    kept_slots: std::collections::HashMap<(usize, u32), (usize, u64)>,
 }
 
 impl ListViews {
@@ -7755,7 +7823,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, heap, step, start, made: Default::default(), kept_slots: Default::default() })
         }
     }
 

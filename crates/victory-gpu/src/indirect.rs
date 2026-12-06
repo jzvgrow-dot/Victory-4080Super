@@ -518,6 +518,14 @@ fn record_clamp_as(
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
+    // Scoped clamp (`VICTORY_CLAMP_SCOPED`): the wait for every earlier
+    // shader write is left out; the scratch's own transitions still
+    // order this clamp after the list's earlier work on the scratch.
+    let scoped = crate::submission::clamp_scoped();
+    if scoped {
+        crate::submission::count(crate::submission::counter::CLAMP_SCOPED);
+    }
+    let waits = waits && !scoped;
     let first = [
         uav_barrier(),
         transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -589,7 +597,18 @@ pub(crate) fn open_batch(
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
     ids[0] = source.0;
-    let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
+    // Grouped sources (`VICTORY_GROUP_SOURCES`): the recent copies are
+    // named once each, so a batch whose executions share a copy reads
+    // it through one source slot.
+    let grouped = crate::submission::group_sources() > 1;
+    let mut seen: Vec<u64> = vec![source.0];
+    let others = recent.iter().filter(|r| {
+        if r.0 == source.0 || grouped && seen.contains(&r.0) {
+            return false;
+        }
+        seen.push(r.0);
+        true
+    }).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the

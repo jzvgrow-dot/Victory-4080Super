@@ -312,6 +312,14 @@ fn start() {
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
+            // Translation threads at the raised priority
+            // (`VICTORY_TRANSLATION_PRIORITY`, on by default): the
+            // submitting thread waits on their work every frame.
+            if crate::submission::translation_priority() {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                // SAFETY: our own thread.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            }
             crate::queue::no_drain_here();
             crate::host::retire_in_batches();
             loop {

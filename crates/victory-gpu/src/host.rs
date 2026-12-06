@@ -567,6 +567,21 @@ fn sweep() {
     let host = host();
     let memory = host.and_then(|h| h.video_memory());
     if let Some(host) = host { host.trim_title_stock(memory); }
+    // The frees the sweep makes (pool trims, idle copies and resources
+    // let go, the pipeline library's file) run on the sweep thread when
+    // an aside switch is on, so the submitting thread does not pay for
+    // them; the sweep is once a second and nothing here is read back by
+    // the submission that follows it.
+    if crate::submission::sweep_free_aside() || crate::submission::hot_sweep_aside() {
+        crate::submission::run_sweep_aside(move || {
+            crate::pool::room(memory);
+            crate::pipeline::trim_library();
+            crate::shadow::let_go_idle();
+            crate::texture::let_go_idle();
+            crate::resource::let_go_idle();
+        });
+        return;
+    }
     crate::pool::room(memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -621,7 +636,15 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        // The release itself on the release thread
+        // (`VICTORY_RELEASE_THREAD`): the object is already safe to let
+        // go (every flight it waited on has finished); only the call
+        // moves off this thread.
+        if crate::submission::release_thread() {
+            crate::submission::defer_release_any(object);
+        } else {
+            drop(object);
+        }
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -654,7 +677,11 @@ fn retire_resource_with(object: ID3D12Resource, batch_on: bool) {
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        if crate::submission::release_thread() {
+            crate::submission::defer_release(move || drop(object));
+        } else {
+            drop(object);
+        }
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -1413,6 +1440,28 @@ static HOST: OnceLock<Option<Host>> = OnceLock::new();
 /// The host GPU if it is made already.
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
+}
+
+/// The host's variable shading rate tier (OPTIONS6), queried once;
+/// 0 while there is no host or no tier.
+pub(crate) fn vrs_tier() -> u32 {
+    static TIER: OnceLock<u32> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        let Some(host) = made_host() else { return 0 };
+        let mut options = windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        // SAFETY: a plain feature query on the host device.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(
+                windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_D3D12_OPTIONS6,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        if ok.is_err() {
+            return 0;
+        }
+        options.VariableShadingRateTier.0 as u32
+    })
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -4013,7 +4062,16 @@ fn submission_batches<'a, T>(
     parts: &'a [usize],
     compare_at: Option<usize>,
 ) -> impl Iterator<Item = &'a [T]> {
-    let ends = parts.iter().filter_map(move |&part| firsts.get(part).copied());
+    // Merged submissions (`VICTORY_MERGE_SUBMISSIONS=0`: a call per
+    // part, as before): the parts go to the queue in one call; the
+    // comparison still starts a call of its own, as buffers decay to
+    // COMMON between calls and the compare must not see a title list's
+    // promotion of one to COPY_DEST.
+    let merged: &[usize] = if crate::submission::merge_submissions() { &[] } else { parts };
+    if merged.is_empty() && parts.len() > 1 {
+        crate::submission::count(crate::submission::counter::MERGED_BATCHES);
+    }
+    let ends = merged.iter().filter_map(move |&part| firsts.get(part).copied());
     let mut from = 0;
     ends.chain(compare_at).chain([lists.len()]).filter_map(move |to| {
         let batch = &lists[from..to];
@@ -4031,15 +4089,17 @@ mod submission_tests {
         let lists = [
             "span start", "timeline start", "first", "prelude", "second", "compare", "timeline end", "span end",
         ];
+        // Merged by default: the parts in one batch, the comparison and
+        // what follows it in another.
         let batches: Vec<_> = submission_batches(&lists, &[2, 3], &[1], Some(5)).collect();
-        assert_eq!(batches, [&lists[..3], &lists[3..5], &lists[5..]]);
+        assert_eq!(batches, [&lists[..5], &lists[5..]]);
     }
 
     #[test]
     fn a_submission_without_comparison_keeps_the_end_markers_with_the_last_part() {
         let lists = ["timeline start", "first", "second", "timeline end"];
         let batches: Vec<_> = submission_batches(&lists, &[1, 2], &[1], None).collect();
-        assert_eq!(batches, [&lists[..2], &lists[2..]]);
+        assert_eq!(batches, [&lists[..]]);
     }
 }
 
@@ -4543,6 +4603,13 @@ fn joins_asked() -> (usize, usize) {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
+    }
+    // Joined parts are reported done only when the last of them runs:
+    // with many joined, the title polls for the first ones while they
+    // wait (`VICTORY_JOIN_FEWER`: at most four to a join).
+    if crate::submission::join_fewer() && parts > crate::submission::join_fewer_cap() {
+        crate::submission::count(crate::submission::counter::JOIN_CAPPED);
+        return (crate::submission::join_fewer_cap(), lists);
     }
     (parts, lists)
 }
@@ -8346,7 +8413,14 @@ impl HostList {
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
-            if scratch_pool() {
+            // A list that holds its buffers (`VICTORY_LIST_HOLD`, more of
+            // them with `VICTORY_LIST_HOLDS_MORE`) keeps its chunks for
+            // its next recording instead.
+            let hold = crate::submission::list_hold() || crate::submission::list_holds_more();
+            if hold {
+                crate::submission::count(crate::submission::counter::LIST_HOLD_SKIPS);
+            }
+            if scratch_pool() && !hold {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
@@ -9530,7 +9604,14 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
-                    if wide_fills() {
+                    // Small fills in place (`VICTORY_FILLS_PLAIN`): under
+                    // 256 bytes the queued fill's call costs more than
+                    // the copy.
+                    let plain = crate::submission::fills_plain() && len < 256;
+                    if plain {
+                        crate::submission::count(crate::submission::counter::FILLS_PLAIN);
+                    }
+                    if wide_fills() && !plain {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
                         continue;
@@ -10562,8 +10643,22 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
-        if refresh_longest_first() {
+        if refresh_longest_first() || crate::submission::front_fast() {
+            if crate::submission::front_fast() {
+                crate::submission::count(crate::submission::counter::FRONT_FAST);
+            }
             longest_first(&mut spans);
+        }
+        // Refreshes shared out in chunks (`VICTORY_REFRESH_CHUNK=16`):
+        // the spans are sorted into the chunk order the helper threads
+        // claim them in, largest first within each chunk, so no thread
+        // is left with only the longest spans at the end.
+        let chunk = crate::submission::refresh_chunk();
+        if chunk > 1 && spans.len() > chunk {
+            crate::submission::count(crate::submission::counter::REFRESH_CHUNKED);
+            for part in spans.chunks_mut(chunk) {
+                longest_first(part);
+            }
         }
         let ahead = spans.len() > 1;
         if ahead {
