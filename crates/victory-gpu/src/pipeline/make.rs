@@ -40,6 +40,11 @@ pub(crate) struct Pending {
     /// A wait for this pipeline already timed out with it still unmade:
     /// later frames do not spend their wait budget on it again.
     waited_out: AtomicBool,
+    /// A budgeted wait already dropped a draw of this pipeline once:
+    /// the next ask waits in full instead of dropping it again, so
+    /// one-time work (a lookup table, a decoration bake) cannot be
+    /// lost forever (`VICTORY_DROPPED_ONCE_LASTING=0`: as before).
+    dropped_once: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -163,6 +168,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             waited_out: AtomicBool::new(false),
+            dropped_once: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -382,6 +388,37 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
+/// The offline preload catalog's budget: bytes of shader containers
+/// the catalog may prebuild before the title asks, in total
+/// (`VICTORY_PRELOAD_CATALOG_BUDGET_MB`, megabytes; unset: 4096).
+/// Mandatory: an unbounded in-title prebuild of the large compute
+/// pipelines pushed one tree's commit to 48 GB.
+fn preload_budget() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("VICTORY_PRELOAD_CATALOG_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4096)
+            * 1024
+            * 1024
+    })
+}
+
+/// Whether the offline preload catalog runs (`VICTORY_PRELOAD_CATALOG=1`):
+/// pipelines the catalog knows (the library's recorded slow builds,
+/// keyed by the pipeline key — shader hashes and the canonical state
+/// description, so the key is stable across translator rebuilds that
+/// leave a shader alone) are prepared before first use, under
+/// [`preload_budget`]. Off by default.
+fn preload_catalog() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELOAD_CATALOG").is_some_and(|v| v == "1"))
+}
+
+/// Bytes of shader containers the catalog has prebuilt so far.
+static PRELOAD_SPENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
@@ -389,6 +426,24 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
+        return;
+    }
+    // The preload catalog: a pipeline the library recorded as slow to
+    // build, prebuilt before first use while the budget lasts. The
+    // charge is the pipelines' shader containers, the part whose size
+    // tracks the host memory a prebuild commits.
+    if preload_catalog() && !p.shaders.is_empty() && super::library::slow(&p.key) {
+        let bytes: u64 = p.shaders.iter().map(|s| s.container.len() as u64).sum();
+        let spent = PRELOAD_SPENT.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if spent <= preload_budget() {
+            super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+            start(p, EARLY);
+        } else {
+            static SAID: OnceLock<()> = OnceLock::new();
+            let _ = SAID.get_or_init(|| {
+                tracing::info!(budget = preload_budget(), "the preload catalog's budget is spent; the rest build at first use");
+            });
+        }
     }
 }
 
@@ -417,16 +472,32 @@ fn wait_once() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    if !screen && wait_once() && p.waited_out.load(Ordering::Relaxed) {
+    // Dropped once: the next ask waits in full (below), never mind
+    // the wait-once shortcut.
+    let dropped = !screen && dropped_once_lasting() && p.dropped_once.load(Ordering::Relaxed);
+    if !screen && !dropped && wait_once() && p.waited_out.load(Ordering::Relaxed) {
         return;
     }
     let budget = if screen { screen_budget() } else { wait_budget() };
-    wait_with_budget(p, frame, screen, budget);
+    wait_with_budget(p, frame, screen, budget, dropped);
 }
+
+/// Whether a pipeline dropped once by a budgeted wait is waited for
+/// in full at its next ask. On by default;
+/// `VICTORY_DROPPED_ONCE_LASTING=0` drops as before.
+fn dropped_once_lasting() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DROPPED_ONCE_LASTING").is_none_or(|v| v != "0"))
+}
+
+/// The keys of pipelines a budgeted wait has dropped once (the
+/// lasting list): their next ask waits in full.
+static DROPPED_ONCE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 /// [`wait`] with its budget in hand; the split lets a test drive a short
 /// budget directly.
-fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
+fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration, in_full: bool) {
     if budget.is_zero() {
         return;
     }
@@ -440,8 +511,10 @@ fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
-        if shared {
+        // A full wait (a pipeline dropped once) is not charged to
+        // the frame's shared budget: it takes the whole budget.
+        let left = if in_full { budget } else { budget.saturating_sub(spent.1) };
+        if shared && !in_full {
             spent.1 += left;
         }
         left
@@ -483,6 +556,13 @@ fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
     // one that failed (`Some(None)`), never sets this.
     if !screen && p.made.get().is_none() {
         p.waited_out.store(true, Ordering::Relaxed);
+        if dropped_once_lasting() && !p.dropped_once.swap(true, Ordering::Relaxed) {
+            DROPPED_ONCE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p.key.clone());
+            tracing::info!(key = p.key, "a pipeline was dropped once; its next ask waits in full");
+        }
     }
 }
 
@@ -718,7 +798,7 @@ mod tests {
         assert!(!p.screen);
         // The first wait spends its (short) budget and times out with the
         // pipeline still unmade.
-        wait_with_budget(&p, 1000, false, Duration::from_millis(10));
+        wait_with_budget(&p, 1000, false, Duration::from_millis(10), false);
         assert!(p.waited_out.load(Ordering::Relaxed));
         // The next frame's wait returns at once, spending nothing.
         let started = Instant::now();

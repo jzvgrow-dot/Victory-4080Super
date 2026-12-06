@@ -569,7 +569,24 @@ extern "system" fn element_offset(
     }
 }
 
-/// Slots the title does not call: size, alignment, offsets, coordinates,
+/// Slot 0x38: an element's coordinates from its byte offset
+/// (`GetTexelCoordinate`). Refused, for XOR-swizzled textures above
+/// all: their addresses depend on the GPU's pipe configuration, and
+/// answering with the pattern's own inverse turned skin patchy where
+/// the title read texels back through it. The refusal is the whole
+/// behaviour (the slot was never answered here); the kill switch is
+/// the name it is known by, `VICTORY_XG_XOR_COORDINATES`: there is no
+/// setting that turns the answers on.
+extern "system" fn element_coordinate(this: This) -> HRESULT {
+    let desc = computer(this).desc;
+    let mode = desc.layout & 0xff;
+    if desc.layout & SWIZZLED != 0 && Swizzle(mode).xor() {
+        tracing::warn!(?desc, "texel coordinates of an XOR-swizzled texture refused");
+    }
+    E_NOTIMPL
+}
+
+/// Slots the title does not call: size, alignment, offsets,
 /// view descriptor, tiled-resource query.
 extern "system" fn unused(this: This) -> HRESULT {
     tracing::warn!(desc = ?computer(this).desc, "unimplemented texture computer method");
@@ -589,7 +606,7 @@ static VTABLE: Vtable = Vtable([
     unused as *const (),    // 0x20 alignment
     unused as *const (),    // 0x28 mip offset
     element_offset as *const (), // 0x30
-    unused as *const (),    // 0x38 element coordinate
+    element_coordinate as *const (), // 0x38 element coordinate
     copy_into as *const (), // 0x40
     copy_from as *const (), // 0x48
     tiling as *const (),    // 0x50

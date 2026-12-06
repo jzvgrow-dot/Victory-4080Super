@@ -61,14 +61,26 @@ pub const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// Guarded-write select elimination for one-bit masks: a select of an
+/// `i1` between a constant mask end and a value is the `and`/`or` it
+/// spells, and a select between the two constants is its condition or
+/// its negation. Exact for every input; the driver's own mask registers
+/// then carry the value instead of a branch-shaped select chain.
+pub const MASKED: u32 = 128;
+/// Pure loop-invariant code motion: a pure instruction in a loop header
+/// whose operands are all made outside the loop is computed once in the
+/// block that enters the loop instead of once per trip. Exact: pure
+/// instructions have no effect and no memory or lane dependence.
+pub const LICM: u32 = 256;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | MASKED | LICM;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
 /// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// for it), and but [`MASKED`]/[`LICM`], which are asked for by name
+/// (`VICTORY_SHADER_OPT=447` is every pass there is).
+pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIRST;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -230,6 +242,12 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        if passes & MASKED != 0 {
+            self.masked_masks();
+        }
+        if passes & LICM != 0 {
+            self.hoist_invariants();
+        }
         if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -246,6 +264,122 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+        }
+    }
+
+    /// [`MASKED`]: one-bit selects against a constant end become the
+    /// boolean operation they spell, in place (the result type is `i1`
+    /// either way).
+    fn masked_masks(&mut self) {
+        let (yes, no) = (self.bool(true), self.bool(false));
+        for i in 0..self.insts.len() {
+            let Op::Select(c, t, f) = self.insts[i].op else {
+                continue;
+            };
+            if self.int_bits(self.insts[i].ty) != Some(1) {
+                continue;
+            }
+            self.insts[i].op = if t == yes && f == no {
+                Op::Select(c, t, f) // the condition itself; FOLD takes it
+            } else if t == yes {
+                Op::Bin(Bin::Or, c, f)
+            } else if f == no {
+                Op::Bin(Bin::And, c, t)
+            } else if t == no && f == yes {
+                Op::Bin(Bin::Xor, c, yes)
+            } else {
+                continue;
+            };
+            if matches!(self.insts[i].op, Op::Bin(Bin::Xor, _, _)) {
+                // `c ^ 1` is the negation; keep the select form instead
+                // when the condition is itself a constant (FOLD's ground).
+                if matches!(c, V::Const(_)) {
+                    self.insts[i].op = Op::Select(c, t, f);
+                }
+            }
+        }
+    }
+
+    /// [`LICM`]: move pure, loop-invariant instructions out of a loop
+    /// header into the one block outside the loop that branches to it.
+    /// Only a header with a single outside predecessor ending in an
+    /// unconditional branch qualifies, and an instruction moves only
+    /// when every operand is a constant, a global, a function, or an
+    /// instruction made in a block that dominates that predecessor.
+    fn hoist_invariants(&mut self) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let tree = self.dominator_tree();
+        // Dominance as ancestor sets over the dominator tree.
+        let mut dom: Vec<Vec<bool>> = vec![vec![false; self.blocks.len()]; self.blocks.len()];
+        let mut stack: Vec<(usize, Vec<usize>)> = vec![(0, Vec::new())];
+        while let Some((b, mut path)) = stack.pop() {
+            path.push(b);
+            for &a in &path {
+                dom[b][a] = true;
+            }
+            for &ch in &tree.children[b] {
+                stack.push((ch, path.clone()));
+            }
+        }
+        let effects = self.effects();
+        // Where each instruction is made.
+        let mut home: Vec<Option<usize>> = vec![None; self.insts.len()];
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &i in block.phis.iter().chain(block.body.iter()) {
+                home[i as usize] = Some(b);
+            }
+        }
+        let is_header = |b: usize, tree: &Tree| {
+            tree.preds[b].iter().any(|&p| dom[b][p] && p != b) || {
+                // A back edge comes from a block the header dominates.
+                tree.preds[b].iter().any(|&p| p == b)
+            }
+        };
+        for h in 0..self.blocks.len() {
+            if !is_header(h, &tree) {
+                continue;
+            }
+            let outside: Vec<usize> = tree.preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| !dom[h][p] && p != h)
+                .collect();
+            let [pre] = outside[..] else { continue };
+            if !matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == h) {
+                continue;
+            }
+            let mut moved: Vec<u32> = Vec::new();
+            for &i in &self.blocks[h].body.clone() {
+                let inst = &self.insts[i as usize];
+                let pure = match &inst.op {
+                    Op::Call(f, _) => effects[*f as usize] == Effect::Pure,
+                    Op::Load(_) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)
+                    | Op::Phi(_) => false,
+                    _ => true,
+                };
+                if !pure {
+                    continue;
+                }
+                let mut invariant = true;
+                for_each_operand(&inst.op, |v| {
+                    if let V::Inst(o) = v {
+                        match home[o as usize] {
+                            Some(b) if dom[pre][b] => {}
+                            _ => invariant = false,
+                        }
+                    }
+                });
+                if invariant {
+                    moved.push(i);
+                }
+            }
+            if moved.is_empty() {
+                continue;
+            }
+            self.blocks[h].body.retain(|i| !moved.contains(i));
+            self.blocks[pre].body.extend(moved);
         }
     }
 

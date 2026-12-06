@@ -1511,6 +1511,47 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// all zeros from a first stage that held light (run 88).
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
+/// New textures that replaced an older texture at the same address
+/// with the same size and bytes per texel: the new one's key (its
+/// `Resource` address) and the old one's. What the GPU drew into the
+/// old image is copied into the new one at its first read
+/// ([`copy_over`]); until then the old image stays shown, as the
+/// slots that show it are not remade. `VICTORY_TEXTURE_ALIAS_COPY_OVER=0`:
+/// no copy-over, as before.
+#[cfg(windows)]
+static COPY_OVER: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(windows)]
+fn copy_over_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ALIAS_COPY_OVER").is_none_or(|v| v != "0"))
+}
+
+/// Copies the GPU-drawn contents of the texture `this` replaced into
+/// it, once, through [`crate::texture::alias`] (an image copy, or
+/// through a buffer when one side is a depth format: that machinery
+/// copies between two formats of one texel width in no other way).
+/// True when the copy was recorded.
+#[cfg(windows)]
+pub(crate) fn copy_over(list: &crate::host::HostList, this: This) -> bool {
+    if this.is_null() || !copy_over_enabled() {
+        return false;
+    }
+    let old = COPY_OVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(this as usize))
+        .copied();
+    let Some(old) = old else { return false };
+    if crate::texture::alias(list, this, old as This) {
+        COPY_OVER.lock().unwrap_or_else(|e| e.into_inner()).remove(&(this as usize));
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn alias_of(this: This) -> Option<This> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2896,6 +2937,21 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
+        if copy_over_enabled() {
+            let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&old) = targets.get(&(resource.data() as u64))
+                && old != at
+                && let Some((_, old_desc)) = texture_memory(old as This)
+            {
+                let same_size = footprint(&old_desc).map(|f| f.size)
+                    == footprint(&desc).map(|f| f.size);
+                let same_texel = element(old_desc.format).map(|e| e.0)
+                    == element(desc.format).map(|e| e.0);
+                if same_size && same_texel {
+                    COPY_OVER.lock().unwrap_or_else(|e| e.into_inner()).insert(at, old);
+                }
+            }
+        }
         if !fills(&desc) {
             TARGETS_AT
                 .lock()

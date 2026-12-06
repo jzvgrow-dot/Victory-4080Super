@@ -276,6 +276,117 @@ fn settle() -> Option<Settle> {
     })
 }
 
+/// Steps of the in-scatter march bound of the air pass
+/// (`VICTORY_AMBIENT_MARCH`; unset: 3, with the settle above the pair
+/// that cleared a fog veil; 0: the single bound at the texel's own
+/// depth, as before).
+fn march() -> u32 {
+    static SET: OnceLock<u32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_MARCH")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(3)
+    })
+}
+
+/// Whether violet leftovers of other memory are dropped from the
+/// probes' light image with the wider threshold (`VICTORY_AMBIENT_DROP_VIOLET`;
+/// on unless `0`). The narrower magenta drop in the shader is older
+/// and stays either way.
+fn drop_violet() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_DROP_VIOLET").is_none_or(|v| v != "0"))
+}
+
+/// Whether the raise tightens each channel of the found light to
+/// half to 1.6 times the local mean, so foliage stops showing
+/// rainbow patches (`VICTORY_AMBIENT_HUE=1`; off by default,
+/// a picture check only).
+fn hue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_HUE").is_some_and(|v| v == "1"))
+}
+
+/// Whether the gather skips the cells no place has reached (their
+/// weight is exactly zero, so the result is the same picture for
+/// less work: `VICTORY_AMBIENT_FAST=1`; off by default until the
+/// identity is re-proven on this tree).
+fn fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_FAST").is_some_and(|v| v == "1"))
+}
+
+/// Whether each cell of the light the visible surfaces send out is
+/// smoothed toward its last value by the settle share instead of
+/// replaced (`VICTORY_AMBIENT_CELL_FOLLOW=1`; off by default). With
+/// it, a frame where the structure builder rests no longer pulses
+/// the stand-in's light at about a hertz.
+fn cell_follow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_CELL_FOLLOW").is_some_and(|v| v == "1"))
+}
+
+/// Whether black texels of a reflection resolve are raised to a
+/// quarter of the light around them, so indoor mirrors are not
+/// pitch black while the traces find nothing
+/// (`VICTORY_MIRROR_AMBIENT=1`; off by default; never while the
+/// structure builder runs, as the hold itself is not).
+fn mirror_ambient() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIRROR_AMBIENT").is_some_and(|v| v == "1"))
+}
+
+/// Whether the denoised indirect specular target is floored at a
+/// tenth of the room estimate after the title's history update, so
+/// bare indoor metals are not pitch black (`VICTORY_SPECULAR_FLOOR=1`;
+/// off by default: a stand-in-lighting tweak, adopted only where the
+/// black-metal failure shows).
+fn specular_floor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPECULAR_FLOOR").is_some_and(|v| v == "1"))
+}
+
+/// Whether black texels the title traces (glass, water) are lit by
+/// the probe estimate instead of staying black, as a stand-in while
+/// the traces find nothing (`VICTORY_REFLECT_FALLBACK=1`; off by
+/// default; not ray tracing and not counted as its progress).
+fn reflect_fallback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFLECT_FALLBACK").is_some_and(|v| v == "1"))
+}
+
+/// Whether the light passes may be found by the places their tables
+/// bind when no program name matches (`VICTORY_AMBIENT_SHAPE=1`;
+/// off by default: without it, a run with no title profile loaded
+/// can leave rooms black while every lamp blows out).
+pub(crate) fn shape() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_SHAPE").is_some_and(|v| v == "1"))
+}
+
+/// A program's part in the stand-in, by the places its tables bind
+/// (the root parameter and dword offset of [`LIGHT`], [`RADIANCE`]
+/// and [`AIR`]), for [`shape`]. The reflections are not found this
+/// way: their places are shared with other resolves.
+pub(crate) fn role_by_binds(programs: &[victory_shader::NativeProgram]) -> Option<Role> {
+    use victory_shader::native::ResourceType;
+    let has = |kind: ResourceType, at: (u8, u32)| {
+        programs.iter().flat_map(|p| &p.used).any(|u| {
+            u.kind == kind && u.slot == at.0 && u.table_offset_dwords == at.1
+        })
+    };
+    if has(ResourceType::Uav, LIGHT) {
+        Some(Role::Resolve)
+    } else if has(ResourceType::Uav, RADIANCE) {
+        Some(Role::Radiance)
+    } else if has(ResourceType::Uav, AIR) {
+        Some(Role::Air)
+    } else {
+        None
+    }
+}
+
 /// The share of the way the slow mean goes at this frame's keeping
 /// ([`Role::Radiance`]; the other passes do not read it).
 fn follow(role: Role) -> f32 {
@@ -358,6 +469,9 @@ RWStructuredBuffer<float4> points : register(u2);
 // what the title's resolve left, what was found and what was written.
 RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// The `probe` constant is a word of flags (see `after`): bit 0 the
+// light probe itself, the rest the tail switches.
+uint flag(uint bit) { return (probe >> bit) & 1; }
 
 #ifdef RESOLVE_DEPTH
 Texture2D<float> depth : register(t0);
@@ -385,7 +499,12 @@ void keep(uint3 at : SV_DispatchThreadID) {
         // Lamps and glints count, but not for everything.
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    float4 kept = float4(sum / 25.0, 1.0);
+    if (flag(5)) {
+        float4 was_cell = cells[at.y * CX + at.x];
+        kept = was_cell.a > 0.0 ? lerp(kept, was_cell, 1.0 - follow) : kept;
+    }
+    cells[at.y * CX + at.x] = kept;
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -426,6 +545,9 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
     for (uint i = 0; i < CELLS; i++) {
         float4 c = cells[CELLS + 1 + i];
+        // A cell no place has reached (its position's fourth part is
+        // zero) has weight exactly zero: skipping it changes nothing.
+        if (flag(4) && c.w == 0.0) continue;
         float3 L = cells[i].rgb;
         float3 d = c.xyz - p;
         float dd = dot(d, d);
@@ -463,7 +585,16 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float room = dot(cells[CELLS].rgb, LUMA), seen_l = dot(seen_there, LUMA);
+    float cap = air * lerp(room, seen_l, far);
+    if (flag(1)) {
+        // The in-scatter march bound: the bound at every step of the
+        // way to the texel's depth, averaged, not only at its end.
+        uint steps = (probe >> 8) & 255;
+        float acc = 0.0;
+        for (uint st = 1; st <= steps; st++) acc += lerp(room, seen_l, far * float(st) / float(steps + 1));
+        if (steps > 0) cap = air * acc / float(steps);
+    }
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -519,6 +650,19 @@ void hold(uint3 at : SV_DispatchThreadID) {
     float top = most * dot(around, LUMA);
     float3 c = unpack(light[at.xy]);
     float has = dot(c, LUMA);
+    if (flag(16) && has < 0.1 * dot(around, LUMA)) {
+        // The specular floor: a tenth of the room estimate, the
+        // texel's own hue kept where it has one.
+        float floor_l = 0.1 * dot(around, LUMA);
+        light[at.xy] = pack(has > 1e-6 ? c * (floor_l / has) : around * 0.1);
+        return;
+    }
+    if (has <= 1e-6) {
+        // A texel the traces left black: the fallback lights it from
+        // the probes' estimate; the mirror raise, at a quarter of it.
+        if (flag(7)) { light[at.xy] = pack(around * most); return; }
+        if (flag(6)) { light[at.xy] = pack(around * (0.25 * most)); return; }
+    }
     if (has > top) light[at.xy] = pack(c * (top / has));
 }
 #endif
@@ -581,11 +725,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
+    // The hue bound: no channel of the found light strays further
+    // from the local mean than half to 1.6 times it.
+    if (flag(3)) found = clamp(found, 0.5 * all, 1.6 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
     float left = dot(was, LUMA);
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.g < (flag(2) ? 0.7 : 0.5) * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     // For `fresh` seconds after the light around jumped (a new room) the
@@ -597,7 +744,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     was *= min(1.0, top / max(has, 1e-6));
     float3 written = max(was, found * least);
     light[p] = pack(written);
-    if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
+    if ((probe & 1) != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
         stats.InterlockedAdd(0, 1, ignored);
         stats.InterlockedAdd(4, uint(min(left, 1000.0) * 256.0), ignored);
@@ -922,7 +1069,20 @@ pub(crate) fn after(
     words[9] = most.to_bits();
     words[15] = least.to_bits();
     words[10] = air().to_bits();
-    words[11] = u32::from(crate::lightprobe::on());
+    // One word of flags: bit 0 the light probe, 1 the march (its step
+    // count in bits 8-15), 2 the wider violet drop, 3 the hue bound,
+    // 4 the fast gather, 5 the cell follow, 6 the mirror raise, 7 the
+    // reflection fallback.
+    words[11] = u32::from(crate::lightprobe::on())
+        | u32::from(march() > 0) << 1
+        | u32::from(drop_violet()) << 2
+        | u32::from(hue()) << 3
+        | u32::from(fast()) << 4
+        | u32::from(cell_follow()) << 5
+        | u32::from(mirror_ambient()) << 6
+        | u32::from(reflect_fallback()) << 7
+        | (march().min(255) << 8)
+        | u32::from(specular_floor()) << 16;
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
