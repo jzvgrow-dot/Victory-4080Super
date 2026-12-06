@@ -422,7 +422,17 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+        // Texture staging may lie in card memory the CPU maps, when
+        // the lane is on and the adapter has room for it.
+        let placed = if crate::copyback::rebar_kind("texture", host.mapped_card_memory()) {
+            host.mapped_card_buffer(BLOCK, false)
+        } else {
+            None
+        };
+        let (buffer, data) = match placed {
+            Some(pair) => pair,
+            None => host.upload_buffer(BLOCK)?,
+        };
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;

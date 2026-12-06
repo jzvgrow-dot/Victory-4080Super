@@ -3498,6 +3498,10 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// The epoch of each step in `copies` (`crate::copyback`): how many
+    /// shader-write or wait steps precede it in the list. Only filled
+    /// when epoch-ordered in-place copies are on.
+    copy_epochs: Vec<usize>,
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
@@ -6342,6 +6346,20 @@ impl Host {
     /// there is one.
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
+        // A fetch on the copy queue must not overtake direct-queue
+        // writes to the ranges it reads: wait for the newest fence the
+        // plans carry before recording it.
+        if crate::copyback::fetch_guard()
+            && let Some(target) = plans.iter().map(|p| p.1).max()
+            && unsafe { self.fence.GetCompletedValue() } < target
+        {
+            crate::copyback::COUNTERS.fetch_guard_waits.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the host's fence and event.
+            unsafe {
+                let _ = self.fence.SetEventOnCompletion(target, self.event);
+                WaitForSingleObject(self.event, INFINITE);
+            }
+        }
         let gathering = std::time::Instant::now();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -6692,6 +6710,12 @@ impl Host {
                         detached.release_tables();
                     }
                     landed.push((flight.lists, flight.order));
+                    if crate::copyback::relay_each() {
+                        // This flight's own work has landed: say so
+                        // now, not after everything else in the batch.
+                        FINISHED.store(flight.number, Ordering::Release);
+                        LINE_LANDED.notify_all();
+                    }
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
@@ -8846,6 +8870,20 @@ impl HostList {
                 return;
             }
         }
+        if crate::copyback::copies_from_place() {
+            let boundaries: Vec<usize> = deferred
+                .copies
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| !matches!(step, Step::Copy(..) | Step::Fill(..)))
+                .map(|(i, _)| i)
+                .collect();
+            let epoch = crate::copyback::epoch_of(deferred.copies.len(), &boundaries);
+            while deferred.copy_epochs.len() < deferred.copies.len() {
+                deferred.copy_epochs.push(0);
+            }
+            deferred.copy_epochs.push(epoch);
+        }
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
@@ -9573,7 +9611,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
-                    if batch.texture_due(staging) {
+                    if batch.texture_due_either(staging) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();
@@ -9857,6 +9895,9 @@ struct Batch {
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
     textures: std::collections::HashSet<usize>,
+    /// The title range each staging buffer in `textures` covers, when
+    /// scoped texture-due tracking is on (`crate::copyback`).
+    texture_ranges: std::collections::HashMap<usize, (usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -10359,6 +10400,26 @@ impl Batch {
         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
+    /// [`Batch::texture_due`] for a texture staging buffer, also noting
+    /// the title range it covers so a later title write forgets only
+    /// the stagings it overlaps.
+    fn texture_due_scoped(&mut self, staging: &std::sync::Arc<crate::texture::Staging>) -> bool {
+        let key = std::sync::Arc::as_ptr(staging) as *const () as usize;
+        let (at, len) = staging.memory();
+        self.texture_ranges.insert(key, (at, at.saturating_add(len)));
+        self.textures.insert(key)
+    }
+
+    /// Texture-due check in the form the submission uses: scoped to
+    /// ranges when that lane is on, the plain set otherwise.
+    fn texture_due_either(&mut self, staging: &std::sync::Arc<crate::texture::Staging>) -> bool {
+        if crate::copyback::texture_due_scoped() {
+            self.texture_due_scoped(staging)
+        } else {
+            self.texture_due(staging)
+        }
+    }
+
     /// Before a step that writes title memory in `[dst, dst + len)`:
     /// pending refreshes are done first, and textures are checked again
     /// after it. Only the refreshes the write overlaps are redone — the
@@ -10369,7 +10430,19 @@ impl Batch {
         let to = dst.saturating_add(len);
         self.ahead
             .retain(|_, range| !overlaps(range.0, range.1, dst, to));
-        self.textures.clear();
+        if crate::copyback::texture_due_scoped() {
+            // Only the stagings this write overlaps are forgotten; the
+            // rest of the submission's refreshed textures stay checked.
+            self.textures.retain(|key| {
+                self.texture_ranges
+                    .get(key)
+                    .is_none_or(|&(a, b)| overlaps(a, b, dst, to))
+            });
+            self.texture_ranges.retain(|key, _| self.textures.contains(key));
+        } else {
+            self.textures.clear();
+            self.texture_ranges.clear();
+        }
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -10407,7 +10480,7 @@ impl Batch {
             let fronts: Vec<ListFront> = fronts.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect();
             for front in &fronts {
                 for staging in &front.textures {
-                    if self.texture_due(staging) {
+                    if self.texture_due_either(staging) {
                         due.push(staging.clone());
                     }
                 }
@@ -10435,7 +10508,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
+                        if self.texture_due_either(staging) {
                             due.push(staging.clone());
                         }
                     }
@@ -11128,9 +11201,15 @@ impl Host {
     }
 
     pub(crate) fn texture_readback_buffer(&'static self, size: u64) -> Option<TextureReadback> {
-        self.texture_readbacks.take(size, texture_readback_idle_limit(), |bytes| {
-            self.read_back_buffer(bytes)
-        })
+        // Read-back buffers at or under the recycle cap are recycled
+        // across submissions while the pool stays under its byte cap.
+        let (per_buffer, pool_cap) = crate::copyback::recycle_readback_limits();
+        let limit = if crate::copyback::recycle_readback() && size <= per_buffer {
+            texture_readback_idle_limit().min(pool_cap)
+        } else {
+            texture_readback_idle_limit()
+        };
+        self.texture_readbacks.take(size, limit, |bytes| self.read_back_buffer(bytes))
     }
 
     /// The synchronous wait paths can warn and proceed when setting the
