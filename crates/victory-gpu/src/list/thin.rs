@@ -219,6 +219,9 @@ impl Recording {
 
     /// Waits until it is translated.
     pub(crate) fn wait(&self) {
+        if crate::guard82::wait_share_drop(0, true) { return; }
+        if crate::guard82::value_waits_on() { crate::guard82::wait_share_note_other_work(); }
+        let _group_named = crate::guard82::group_wait_honoured(true);
         let mut inner = held(&self.inner);
         while !self.done() {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());

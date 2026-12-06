@@ -5373,6 +5373,9 @@ impl Shadow {
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
+        crate::guard82::at_refresh_site(from, to, crate::guard82::RefreshKind::Texture);
+        if crate::guard82::texture_turns_on() && !crate::guard82::texture_turn_due(from, 0, 0) { return; }
+        if crate::guard82::texture_backoff_skip(0, 0) { return; }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
             return;

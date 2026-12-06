@@ -1121,6 +1121,8 @@ pub(crate) fn one_asking_test() -> std::sync::MutexGuard<'static, ()> {
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
 /// [`ask_once_end`].
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
+    if crate::guard82::ask_first_on() { crate::guard82::count(crate::guard82::C_GUARD_BATCH, 0); }
+    let _guard_batch = crate::guard82::guard_batch(ranges);
     if !once() {
         return;
     }
@@ -1267,6 +1269,7 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    crate::guard82::at_wrote_site(at, len);
     let _note_cpu = NoteCpu::start();
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
@@ -1405,6 +1408,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    crate::guard82::at_ask_site(start, end, guarded);
     let _note_cpu = NoteCpu::start();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
@@ -2921,6 +2925,7 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    crate::guard82::at_guard_site(start / BLOCK, end.div_ceil(BLOCK));
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
