@@ -286,6 +286,16 @@ struct Lower<'a> {
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
+    /// Values some instruction or join reads as a number, built once
+    /// over the whole program ([`Self::read_as_number`] used to rescan
+    /// every block for every lookup).
+    number_reads: HashSet<Value>,
+    /// Every instruction reading a value, by value: (block, instruction
+    /// index), built once over the whole program.
+    value_readers: HashMap<Value, Vec<(usize, usize)>>,
+    /// Loop headers whose trip count is fixed by constants, with the
+    /// count ([`super::tail::loop_cap`]).
+    fixed_trips: HashMap<usize, u32>,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
@@ -439,6 +449,85 @@ struct LaneState {
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     strides: HashMap<(usize, Site, u8), V>,
     clane: Option<V>,
+}
+
+/// The loop headers of `p` whose trip count is fixed by constants,
+/// with the count: a header phi compared against a constant in a
+/// less-than compare, stepped by one each trip (the phi's back-edge
+/// value is an add of the phi and one). Nested headers are left out:
+/// an inner loop's count says nothing about how often it is entered.
+/// A header is a block some predecessor does not precede in code
+/// order (a back edge), and its region for nesting is the span from
+/// the header to that predecessor.
+fn fixed_trips(p: &Program) -> HashMap<usize, u32> {
+    let back: Vec<Option<usize>> = p
+        .blocks
+        .iter()
+        .map(|b| b.preds.iter().copied().filter(|&q| q >= b_offset(p, b)).max())
+        .collect();
+    let mut out = HashMap::new();
+    for (h, b) in p.blocks.iter().enumerate() {
+        let Some(end) = back[h] else { continue };
+        let nested = back.iter().enumerate().any(|(h2, e2)| {
+            h2 != h && e2.is_some_and(|e| h2 <= h && h <= e)
+        });
+        if nested {
+            continue;
+        }
+        let _ = end;
+        for phi in &b.phis {
+            let want = match phi.reg {
+                Reg::S(code) => Operand::Scalar { code, dwords: 1 },
+                Reg::V(reg) => Operand::Vector { reg, dwords: 1 },
+                Reg::Scc => continue,
+            };
+            // Stepped by one: an add reading the phi, writing a phi arg.
+            let stepped = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                i.name().contains("_add")
+                    && i.reads.iter().any(|r| r.1 == phi.value)
+                    && i.writes.iter().any(|w| phi.args.contains(&w.1))
+                    && match &i.fields {
+                        Fields::Sop { src, .. } => src.iter().any(|o| {
+                            matches!(o, Operand::Const(129) | Operand::Literal(1))
+                        }),
+                        _ => false,
+                    }
+            });
+            if !stepped {
+                continue;
+            }
+            for i in p.blocks.iter().flat_map(|b| &b.insts) {
+                let name = i.name();
+                if !name.contains("_cmp_l") {
+                    continue;
+                }
+                let Fields::Sop { src, imm, .. } = &i.fields else {
+                    continue;
+                };
+                if !src.iter().any(|o| *o == want) {
+                    continue;
+                }
+                let k = src.iter().find_map(|o| match o {
+                    Operand::Literal(k) => Some(*k),
+                    Operand::Const(c @ 128..=192) => Some(u32::from(*c) - 128),
+                    _ => None,
+                }).or_else(|| imm.map(u32::from));
+                if let Some(k) = k {
+                    let trip = if name.contains("_cmp_le") { k + 1 } else { k };
+                    if trip > 0 {
+                        out.insert(h, trip);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The code-order index of block `b` in `p` (blocks are stored in
+/// code order, so this is its position).
+fn b_offset(p: &Program, b: &crate::ir::Block) -> usize {
+    p.blocks.iter().position(|x| std::ptr::eq(x, b)).unwrap_or(0)
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1954,7 +2043,15 @@ impl<'a> Lower<'a> {
         // is recorded in bits 0..2 or in the DXIL output signature.
         const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
         const DEPTH_STENCIL_EXPORTS: u32 = 0b111;
+        // With the safe form asked for, a program that stores anywhere
+        // is refused: only a program whose sole stores are the
+        // slot-feedback stores (here: no stores at all) may test early.
+        let stores_any = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+                && (i.name().contains("store") || i.name().contains("atomic"))
+        });
         if early_depth
+            && !(super::early_depth_safe() && stores_any)
             && let StageIo::Ps { db_shader_control, .. } = x.native.io
             && db_shader_control & DEPTH_BEFORE_SHADER != 0
             && db_shader_control & DEPTH_STENCIL_EXPORTS == 0
@@ -2211,6 +2308,32 @@ impl<'a> Lower<'a> {
             x,
             bad,
             lane_fail: HashMap::new(),
+            number_reads: {
+                let mut set = HashSet::new();
+                for b in &p.blocks {
+                    for phi in &b.phis {
+                        set.extend(phi.args.iter().copied());
+                    }
+                    for i in &b.insts {
+                        if matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_)) {
+                            set.extend(i.reads.iter().map(|r| r.1));
+                        }
+                    }
+                }
+                set
+            },
+            value_readers: {
+                let mut map: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+                for (bi, b) in p.blocks.iter().enumerate() {
+                    for (ii, i) in b.insts.iter().enumerate() {
+                        for r in &i.reads {
+                            map.entry(r.1).or_default().push((bi, ii));
+                        }
+                    }
+                }
+                map
+            },
+            fixed_trips: fixed_trips(p),
             vals: HashMap::new(),
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
@@ -3578,13 +3701,7 @@ impl<'a> Lower<'a> {
     /// Whether some instruction reads `v` as a number (or may, through a
     /// join), rather than in a descriptor operand.
     fn read_as_number(&self, v: Value) -> bool {
-        self.x.p.blocks.iter().any(|b| {
-            b.phis.iter().any(|p| p.args.contains(&v))
-                || b.insts.iter().any(|i| {
-                    matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
-                        && i.reads.iter().any(|r| r.1 == v)
-                })
-        })
+        self.number_reads.contains(&v)
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -3593,10 +3710,8 @@ impl<'a> Lower<'a> {
     /// waterfall loop keeps a descriptor's dwords per lane, reads the first
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
-        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            if !i.reads.iter().any(|r| r.1 == v) {
-                return false;
-            }
+        self.value_readers.get(&v).into_iter().flatten().any(|&(bi, ii)| {
+            let i = &self.x.p.blocks[bi].insts[ii];
             let name = i.name();
             let moves = matches!(
                 name,
@@ -13863,6 +13978,10 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
+        // A loop whose trip count is fixed by constants runs whole
+        // past the stage cap (nested loops and counts of 65,536 or
+        // more keep the cap): cutting it changes the values it makes.
+        let limit = super::tail::loop_cap(limit, self.fixed_trips.get(&to).copied(), false);
         let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)

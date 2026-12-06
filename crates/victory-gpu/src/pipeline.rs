@@ -103,6 +103,21 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// A compute program's part in the stand-in for the indirect light,
+/// found by the places its tables bind when its name names none of
+/// them (`VICTORY_AMBIENT_SHAPE=1`, [`crate::ambient::shape`]).
+#[cfg(windows)]
+fn ambient_by_binds(bytes: &[u8]) -> Option<crate::ambient::Role> {
+    if !crate::ambient::shape() {
+        return None;
+    }
+    use victory_shader::{Container, FourCC};
+    let c = Container::parse(bytes).ok()?;
+    let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+    let programs = victory_shader::native_programs(part.data).ok()?;
+    crate::ambient::role_by_binds(&programs)
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -118,7 +133,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                ambient: (stage == "compute")
+                    .then(|| crate::ambient::role(bytes).or_else(|| ambient_by_binds(bytes)))
+                    .flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]

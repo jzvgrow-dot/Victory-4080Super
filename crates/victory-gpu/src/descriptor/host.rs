@@ -696,6 +696,17 @@ pub(crate) enum Rule {
 /// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
 
+/// Whether a small view that does not overlap the span it clashes
+/// with is kept in the spans instead of dropped (`VICTORY_SPAN_FIX`;
+/// on unless `0`). Without it, a view of under [`HEAD`] bytes that
+/// starts inside another texture's first block — but over none of
+/// its bytes — was made stale or left out, and small props read
+/// black.
+fn span_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPAN_FIX").is_none_or(|v| v != "0"))
+}
+
 impl Spans {
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
@@ -755,6 +766,15 @@ impl Spans {
         let mut stale = Vec::new();
         for at in clashing {
             if at == start && same(self.by_start.get(&at)) {
+                continue;
+            }
+            // A small view over none of the clashing span's bytes is
+            // kept: the two are not the same texture's memory.
+            if span_fix()
+                && end - start < HEAD
+                && let Some(&(old_end, _)) = self.by_start.get(&at)
+                && (end <= at || start >= old_end)
+            {
                 continue;
             }
             if !newer || rule == Rule::Never {

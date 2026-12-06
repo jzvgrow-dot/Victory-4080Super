@@ -5267,6 +5267,10 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            // A texture that replaced another at its address: the old
+            // image's GPU-drawn contents are copied over at this first
+            // read (the old image stayed shown until now).
+            let aliased = aliased || crate::resource::copy_over(list, *resource as This);
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
