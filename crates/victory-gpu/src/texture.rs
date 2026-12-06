@@ -857,6 +857,18 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // concurrent frames never overwrite each other or stall on staging hashes.
     if staging.movie_plane() {
         let (at, len) = staging.memory();
+        // An unchanged plane the host texture already holds is not
+        // uploaded again.
+        if crate::copyback::plane_same() && staging.uploaded.load(Relaxed) {
+            let key = std::sync::Arc::as_ptr(&staging) as usize;
+            let same = with_read(len, |read| {
+                crate::host::read_there(at as *const u8, read) == len
+                    && crate::copyback::plane_seen(key, digest(read).0)
+            });
+            if same {
+                return;
+            }
+        }
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
@@ -1060,6 +1072,13 @@ fn fill_plane(
     }
     with_read(len, |read| {
         crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
+        // A plane that is all zeros detiles to zeros: fill instead.
+        if crate::copyback::staging_zero_skip() && crate::copyback::all_zero(read) {
+            crate::copyback::COUNTERS.zero_staging_skips
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            out.fill(0);
+            return;
+        }
         if let Err(error) = layout.detile(read, 0, 0, out, pitch, bytes) {
             out.fill(0);
             once!("could not copy the linear plane into the list's upload buffer: {error:?}");
@@ -1911,12 +1930,38 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
-    with_read(size, |read| {
+    // Hash backoff: a texture found unchanged many checks in a row is
+    // rehashed only every `VICTORY_TEXTURE_HASH_BACKOFF` checks; the
+    // checks in between take the last verdict.
+    static RUNS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, u64>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if std::env::var_os("VICTORY_TEXTURE_HASH_BACKOFF").is_some() {
+        let run = RUNS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(resource as usize))
+            .copied()
+            .unwrap_or(0);
+        if run > 0 && !crate::copyback::hash_due(run) {
+            crate::copyback::COUNTERS.hash_backoff_skips.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+    }
+    let same = with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
         }
         digest(read) == held
-    })
+    });
+    if std::env::var_os("VICTORY_TEXTURE_HASH_BACKOFF").is_some() {
+        let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+        if same {
+            *runs.entry(resource as usize).or_default() += 1;
+        } else {
+            runs.remove(&(resource as usize));
+        }
+    }
+    same
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -2181,6 +2226,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
+            // Detile staging from the pool only, when the lane is on:
+            // no per-texture staging allocation is made.
+            if crate::copyback::detile_pooled_staging() {
+                return None;
+            }
             let speculative = PICKING.get().is_some() && !BAKING.get();
             if crate::residency::upload_refused()
                 || (speculative && !crate::residency::allow_staging_growth(false))

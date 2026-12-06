@@ -2537,6 +2537,31 @@ pub(crate) fn is_resource(this: This) -> bool {
         && usize::from_ne_bytes(table) == RESOURCE_FUNCTIONS.0.as_ptr() as usize
 }
 
+/// A title texture's host copy, from this thread's last resolution of
+/// the same texture when it is still alive: texback targets and
+/// uploads ask for the same copy many times a frame.
+#[cfg(windows)]
+pub(crate) fn host_copy_known(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<Option<(usize, std::sync::Weak<HostTexture>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    if crate::copyback::known_texture()
+        && let Some(copy) = KNOWN.with(|known| {
+            known
+                .borrow()
+                .as_ref()
+                .filter(|(at, _)| *at == this as usize)
+                .and_then(|(_, weak)| weak.upgrade())
+        })
+    {
+        return Some(copy);
+    }
+    let copy = host_copy(this)?;
+    KNOWN.with(|known| *known.borrow_mut() = Some((this as usize, std::sync::Arc::downgrade(&copy))));
+    Some(copy)
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
@@ -2909,6 +2934,16 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+        // Creation-time unordered access (flag 0x8), for the copy
+        // placement lane: only a buffer created without it can have
+        // its copy placed in card memory the CPU maps.
+        crate::copyback::note_creation(resource.data() as u64, desc.width, desc.flags & 0x8 != 0);
+        crate::copyback::note_allocation_birth(resource.data() as u64, crate::copyback::frame_tick());
+        // A heap that gives the CPU no page access classifies its
+        // buffers GPU-only for the copy-back lane.
+        if heap.cpu_pages == 0 {
+            crate::copyback::note_gpu_only_class(resource.data() as u64);
+        }
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
