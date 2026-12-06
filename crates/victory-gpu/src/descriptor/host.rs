@@ -5141,7 +5141,49 @@ fn make_twinned(
                 // raw, with no end on AMD.
                 return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
             }
+            if address.is_multiple_of(256) {
+                // The heap twin: a buffer in a twinned heap on 256 bytes
+                // is read by the card from the twin's copy of its bytes,
+                // at the same offset, kept current by the sync rounds.
+                if let Some((twin_gpu, kept)) = crate::heap_twin::served(address)
+                    && twin_gpu.is_multiple_of(256)
+                {
+                    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                        BufferLocation: twin_gpu,
+                        SizeInBytes: constant_bytes(size),
+                    };
+                    // SAFETY: slots of our heap; the range lies in the
+                    // twin's copy of the buffer's bytes.
+                    unsafe {
+                        device.CreateConstantBufferView(Some(&desc), at);
+                        if let Some(twin) = twin {
+                            device.CreateConstantBufferView(Some(&desc), twin);
+                        }
+                    }
+                    return Some(Some(kept));
+                }
+            }
             if gpu % 256 != 0 {
+                // The heap twin's alignment patching: the twin of the
+                // heap holding the buffer serves an aligned copy of its
+                // bytes, so the view is made on 256 after all and the
+                // slot stands instead of the draw's table being rebuilt
+                // around a copy at submission.
+                if let Some((aligned, kept)) = crate::heap_twin::cbv_slot(address, u64::from(size)) {
+                    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                        BufferLocation: aligned,
+                        SizeInBytes: constant_bytes(size),
+                    };
+                    // SAFETY: slots of our heap; the range lies in the
+                    // twin's aligned copy of the buffer's bytes.
+                    unsafe {
+                        device.CreateConstantBufferView(Some(&desc), at);
+                        if let Some(twin) = twin {
+                            device.CreateConstantBufferView(Some(&desc), twin);
+                        }
+                    }
+                    return Some(Some(kept));
+                }
                 once!(
                     address = format_args!("{address:#x}"),
                     "constant buffer not 256-byte aligned on the host"
