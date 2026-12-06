@@ -107,6 +107,13 @@ impl Heap {
             }
             Some(h)
         });
+        if built.is_some() {
+            // The heap twin, if its switch is on: made here, still under
+            // `pending` and before the `SYNC_ROUNDS` section below, so
+            // the lock order (`pending` -> `SYNC_ROUNDS`) holds.
+            let bytes = increment(self.desc.kind).map_or(0, |s| u64::from(s) * u64::from(self.desc.count));
+            crate::heap_twin::note_heap(self.start, bytes);
+        }
         if built.is_some() && sync_aside() {
             let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
             let _ = self.host.set(built);
@@ -564,6 +571,9 @@ pub(crate) fn sync_heaps() {
                 phase.end();
                 spent[0] += since(began);
                 crate::port_descriptors::asked(&taken);
+                // The heap twin, if one stands, is refreshed from the
+                // same dirty ranges this round took.
+                crate::heap_twin::refresh(start, &taken);
             }
             parts = port_scan_parts(
                 &marked,
@@ -577,6 +587,9 @@ pub(crate) fn sync_heaps() {
             let phase = crate::timeline::span("the heaps' records: asking");
             let taken = written.take(start as usize, end as usize);
             phase.end();
+            // The heap twin, if one stands, is refreshed from the same
+            // dirty ranges this round took.
+            crate::heap_twin::refresh(start, &taken);
             spent[0] += since(began);
             for (range_from, range_end) in taken {
                 let mut page = range_from & !(crate::watch::PAGE - 1);
@@ -1084,6 +1097,7 @@ impl Drop for Heap {
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
         crate::port_descriptors::let_go(self.start);
+        crate::heap_twin::forget(self.start);
     }
 }
 

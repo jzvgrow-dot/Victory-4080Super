@@ -89,6 +89,8 @@ mod port;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
+mod heap_twin;
+#[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]
 mod port_journal;
