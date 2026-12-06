@@ -479,6 +479,11 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
 /// to wait that do not pass through its lists' methods is not known.
 fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    // The gather of a list's indirect records into one clamp pass
+    // (`VICTORY_INDIRECT_GATHER=0`: each record clamped on its own).
+    if !crate::submission::indirect_gather() {
+        return 0;
+    }
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
         Ok("2") => 2,
@@ -1440,6 +1445,28 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        // Variable shading rate (`VICTORY_VRS`, off by default): only
+        // colour+depth passes take the coarser rate; UI, HUD and post
+        // passes (no depth target) are forced back to 1x1.
+        if crate::submission::vrs_asked() {
+            use windows::Win32::Graphics::Direct3D12::{D3D12_SHADING_RATE, ID3D12GraphicsCommandList6};
+            use windows::core::Interface;
+            let kind = if dsv.is_some() && !rtvs.is_empty() {
+                crate::submission::PassKind::Depth
+            } else {
+                crate::submission::PassKind::Full
+            };
+            let rate = crate::submission::vrs_rate(kind, crate::host::vrs_tier());
+            let shading = D3D12_SHADING_RATE(match rate {
+                1 => 0x4, // 2x1
+                2 => 0x5, // 2x2
+                _ => 0,   // 1x1
+            });
+            if let Ok(list6) = list.list.cast::<ID3D12GraphicsCommandList6>() {
+                // SAFETY: an open list; a plain state call.
+                unsafe { list6.RSSetShadingRate(shading, None) };
+            }
+        }
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -2378,7 +2405,7 @@ impl State {
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
-            list.refreshes_coming(move || {
+            let walk = move || {
                 crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
@@ -2386,7 +2413,20 @@ impl State {
                 })
                     .flatten()
                     .unwrap_or_default()
-            });
+            };
+            // As a job of its own (`VICTORY_HEAP_WORKER` /
+            // `VICTORY_HEAP_WALK_THREAD`): the walk runs on the heap
+            // worker and its refreshes are handed to the list when done,
+            // instead of the list's aside closure running it.
+            if crate::submission::heap_worker() || crate::submission::heap_walk_thread() {
+                let (done, rx) = std::sync::mpsc::channel();
+                crate::submission::heap_job(Box::new(move || {
+                    let _ = done.send(walk());
+                }));
+                list.refreshes_coming(move || rx.recv().unwrap_or_default());
+            } else {
+                list.refreshes_coming(walk);
+            }
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
                 shadow.refresh(list, from, to - from);
@@ -3512,6 +3552,11 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        // For precise barriers: a dispatch whose program can store is
+        // outstanding work on this list until a barrier takes it.
+        if p.stages.iter().any(|s| s.translated().stores) {
+            crate::submission::mark_uav_dirty(std::ptr::from_ref(list) as usize, 0);
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         use crate::ambient::{Dispatched, Role, note_reflect};
@@ -4224,11 +4269,17 @@ impl State {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
-                let once = ready_once() && selected.is_empty() && !group.has_uav;
+                // (`VICTORY_TABLE_MEMO` names the same skip on its own: an
+                // entry made ready earlier in this list is not made again.)
+                let memo = crate::submission::table_memo();
+                let once = (ready_once() || memo) && selected.is_empty() && !group.has_uav;
                 if once
                     && known.epoch == list.epoch()
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
+                    if memo {
+                        crate::submission::count(crate::submission::counter::TABLE_MEMO_SKIPS);
+                    }
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
@@ -4299,8 +4350,16 @@ impl State {
             let recording = self.recording;
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            // (`VICTORY_TABLE_NAMED_ONLY`: only the slots the program
+            // names are made; the rest are made null.)
+            let named_only = crate::submission::table_named_only();
             for k in 0..n {
                 let index = first + k;
+                if named_only && group.entry(k).is_none() && selected.binary_search(&k).is_err() {
+                    crate::submission::count(crate::submission::counter::TABLE_NAMED_SKIPS);
+                    host.make_null(index);
+                    continue;
+                }
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
@@ -4781,6 +4840,12 @@ impl State {
             crate::pipeline::host_pipeline(pipeline)
         };
         let Some(p) = host else {
+            // A dropped dispatch arms the indirect guard
+            // (`VICTORY_INDIRECT_GUARD`): from here on every indirect
+            // execution's arguments are bounded before they are read.
+            if kind == DISPATCH {
+                crate::submission::note_dispatch_dropped();
+            }
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(pipeline);
             return false;
@@ -4860,8 +4925,24 @@ impl State {
             }
             self.window = None;
         }
+        // A straight read (`VICTORY_CLAMP_GONE`): one record, no count
+        // buffer, of a copy the title itself placed in place, while no
+        // host pipeline is making and none has made for the quiet
+        // window: the record is read in place on the copy and the clamp
+        // pass is skipped for it. Any other shape is clamped as usual.
+        let straight = crate::submission::clamp_gone()
+            && max == 1
+            && count.is_none()
+            && in_place
+            && crate::submission::clamp_gone_allowed(crate::pipeline::making());
+        if straight {
+            crate::submission::count(crate::submission::counter::CLAMP_GONE_STRAIGHT);
+            args.refresh(list, arguments, len);
+            self.batch = None;
+            self.window = None;
+        }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
+        let batch = if !straight && !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -4894,7 +4975,7 @@ impl State {
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base));
-        let (bounded, at) = match batch.or(hit) {
+        let (bounded, at) = match if straight { Some((args.buffer.clone(), offset)) } else { batch.or(hit) } {
             Some(hit) => hit,
             None => {
                 // A record a short step after the last window's last one
@@ -4952,6 +5033,9 @@ impl State {
                 (bounded, 0)
             }
         };
+        if !straight {
+            crate::submission::note_indirect_bounded();
+        }
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -4995,6 +5079,9 @@ impl State {
             self.mesh_scissor(list, false);
         }
         if kind == DISPATCH {
+            if p.stages.iter().any(|s| s.translated().stores) {
+                crate::submission::mark_uav_dirty(std::ptr::from_ref(list) as usize, 0);
+            }
             self.buffers_written();
         } else {
             self.drew(

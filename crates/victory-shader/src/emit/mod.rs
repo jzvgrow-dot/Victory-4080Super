@@ -449,6 +449,13 @@ pub struct UserData {
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
+/// The conservative translation of a container: as [`translate`], with
+/// the wave-size pin dropped ([`lower::with_conservative_wave`]). For a
+/// pipeline the driver refused in its pinned form.
+pub fn translate_conservative(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_conservative_wave(|| translate(container))
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {

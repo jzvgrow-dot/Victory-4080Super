@@ -324,6 +324,16 @@ $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path -LiteralPath $victory -PathType Leaf)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Write-Host "No $Exe."; exit 1 }
 $victory = (Resolve-Path -LiteralPath $victory).Path
+# A differently named runner (`VICTORY_EXE_NAME=game.exe`): the built
+# executable is copied to that name beside itself and run from there,
+# so the process does not carry the built name. The build and its
+# packaging are untouched; without the variable, `victory.exe` runs.
+if ($env:VICTORY_EXE_NAME -and $env:VICTORY_EXE_NAME -ne 'victory.exe') {
+    $named = Join-Path (Split-Path -LiteralPath $victory) $env:VICTORY_EXE_NAME
+    Copy-Item -LiteralPath $victory -Destination $named -Force
+    $victory = $named
+    Write-Host "Runner named $victory (VICTORY_EXE_NAME)"
+}
 Write-Host "Vice-Tay executable $victory"
 try {
     $checksum = Get-FileHash -LiteralPath $victory -Algorithm SHA256 -ErrorAction Stop

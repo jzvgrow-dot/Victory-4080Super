@@ -1709,6 +1709,29 @@ pub(super) fn with_mask_ops_on_numbers<R>(translate: impl FnOnce() -> R) -> R {
     result
 }
 
+thread_local! {
+    /// Whether the translation drops its wave-size pin
+    /// ([`with_conservative_wave`]).
+    static CONSERVATIVE_WAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `translate` with the wave-size pin dropped: the conservative
+/// form of a program, for a driver that refused the pinned form. The
+/// program's own wave arithmetic is unchanged; only the requirement
+/// declared to the driver goes, which is safe where every wave the
+/// card runs has the size the program was written for.
+pub fn with_conservative_wave<R>(translate: impl FnOnce() -> R) -> R {
+    let before = CONSERVATIVE_WAVE.replace(true);
+    let result = translate();
+    CONSERVATIVE_WAVE.set(before);
+    result
+}
+
+/// Whether the running translation is the conservative form.
+pub(super) fn conservative_wave() -> bool {
+    CONSERVATIVE_WAVE.get()
+}
+
 /// Whether programs with console lanes in groups of several host waves take their console
 /// threads from a group counter (`ticket`, issue #1243). `VICTORY_THREAD_TICKET=0`: the flat id
 /// of the wave's first lane rounded down, as before.
@@ -3064,7 +3087,9 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
-        let wave_size = self.s.wave_size;
+        // The conservative form declares no wave size at all.
+        let wave_size = if conservative_wave() { None } else { self.s.wave_size };
+        self.s.wave_size = wave_size;
         Ok(Lowered {
             wave_size,
             cmp_samplers,
