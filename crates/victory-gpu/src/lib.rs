@@ -158,6 +158,8 @@ pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
+mod guard82;
+#[cfg(windows)]
 mod watch;
 #[cfg(windows)]
 mod gpuro;

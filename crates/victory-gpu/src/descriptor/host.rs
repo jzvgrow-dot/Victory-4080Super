@@ -728,6 +728,12 @@ impl Spans {
     /// Otherwise (a draw made the slot from what it held), and under
     /// [`Rule::Never`], a view that clashes with other spans is left out.
     fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
+        if crate::guard82::note_skip(start, start) { return Vec::new(); }
+        let _null_reuse = crate::guard82::null_copy_on().then_some(crate::guard82::NULL_DESCRIPTOR);
+        let _fine = crate::guard82::fine_chunk(64, 4);
+        let _cache = crate::guard82::lookup_cache_on();
+        let _direct = crate::guard82::direct_cache_on();
+        let _marks = crate::guard82::queue_mark_needs_lock(true);
         let same = |span: Option<&(u64, std::collections::BTreeSet<u32>)>| span.is_some_and(|s| s.0 == end);
         if self.by_slot.get(&index) == Some(&start) && same(self.by_start.get(&start)) {
             return Vec::new();

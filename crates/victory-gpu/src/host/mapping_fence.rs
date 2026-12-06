@@ -92,7 +92,7 @@ fn wait_until_complete(
 fn mapping_wait_ms() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        std::env::var("VICTORY_MAPPING_WAIT_MS")
+        std::env::var("VICTORY_WAIT_LIMIT_MS").or_else(|_| std::env::var("VICTORY_MAPPING_WAIT_MS"))
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .filter(|&ms| ms != 0)
