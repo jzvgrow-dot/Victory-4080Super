@@ -359,7 +359,21 @@ fn build_ctrl7_meta(ctrl: u16) -> Ctrl7Meta {
     }
 }
 
+/// Bytes of the format's constant tables embedded in this crate, when a
+/// copy is available to embed. The tables are format constants; a build
+/// without them reports that from [`Tables::builtin`] and callers fall
+/// back to a table file supplied at run time.
+pub const BUILTIN_TABLES: Option<&[u8]> = None;
+
 impl Tables {
+    /// The embedded constant tables, parsed once per call.
+    pub fn builtin() -> Result<Tables, Error> {
+        match BUILTIN_TABLES {
+            Some(bytes) => Tables::parse(bytes),
+            None => Err(Error("no BCPack tables embedded in this build")),
+        }
+    }
+
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
     /// frequency of each of its symbols), the rank tables (BC1 256 B, BC3
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control

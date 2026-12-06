@@ -260,6 +260,8 @@ pub fn run(
     if execute {
         check_cpu_features()?;
     }
+    apply_tested_settings();
+    victory_hle::warm_dlss();
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
@@ -1009,4 +1011,43 @@ mod cpu_check_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+
+/// The tested settings, baked in: they win over launcher-set environment
+/// values, a beside-exe `victory-settings.txt` wins over both, and
+/// `VICTORY_KEEP_ENV=1` restores environment precedence. Values the
+/// launcher set that are replaced are printed at the top of the log.
+fn apply_tested_settings() {
+    const TESTED: &[(&str, &str)] = &[
+        ("VICTORY_TEXTURE_NO_WAIT", "1"),
+        ("VICTORY_RELAY", "2"),
+        ("VICTORY_CARD_STEPS", "2"),
+        ("VICTORY_D3D12_DRED", "faults"),
+    ];
+    let file_values: std::collections::HashMap<String, String> = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("victory-settings.txt"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
+        .collect();
+    for (key, tested) in TESTED {
+        let (value, replaced) = victory_hle::tail_switches::resolve_setting(
+            key,
+            Some(tested),
+            file_values.get(*key).map(String::as_str),
+        );
+        if let Some(replaced) = replaced {
+            tracing::info!(key, replaced, "tested settings: launcher value replaced");
+        }
+        // SAFETY: set before the title or any worker thread starts.
+        unsafe {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
 }
