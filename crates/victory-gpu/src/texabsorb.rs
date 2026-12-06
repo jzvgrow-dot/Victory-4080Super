@@ -418,7 +418,7 @@ flag!(rebar_coalesce, "VICTORY_REBAR_COALESCE");
 value!(slot_feedback_every, "VICTORY_SLOT_FEEDBACK_EVERY", 0);
 pub(crate) fn feedback_frame(frame: u64) -> bool {
     let n = slot_feedback_every();
-    n <= 1 || frame % n == 0
+    n <= 1 || frame.is_multiple_of(n)
 }
 
 // The texture queue is indexed by the frame the data is due, not by

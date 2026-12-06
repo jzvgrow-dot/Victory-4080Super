@@ -7,6 +7,8 @@
 //! a submission computes; it decides where and when the work runs, and
 //! what may be skipped because it was already done.
 
+#![allow(dead_code)] // switchboard: switches and decision helpers land ahead of the call-site gates that consult them
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -296,7 +298,7 @@ impl SlotsBitmap {
         let mut word = from / 64;
         while word < self.words.len() {
             let block = word / 64;
-            if self.summary[block] >> (word % 64) & 1 == 0 && word % 64 != 0 {
+            if self.summary[block] >> (word % 64) & 1 == 0 && !word.is_multiple_of(64) {
                 // A whole summary block with nothing taken: its first
                 // word is free at its start.
                 let at = word * 64;
@@ -1019,6 +1021,7 @@ fn cull_segments_scalar(segments: &mut [[f32; 8]], lo: [f32; 3], hi: [f32; 3]) -
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::incompatible_msrv)] // the AVX-512 intrinsics are stable since 1.89; the pinned toolchain is newer and the kernels are runtime-gated
 #[target_feature(enable = "avx512f")]
 unsafe fn cull_segments_wide(segments: &mut [[f32; 8]], lo: [f32; 3], hi: [f32; 3]) -> usize {
     use std::arch::x86_64::*;
@@ -1033,8 +1036,7 @@ unsafe fn cull_segments_wide(segments: &mut [[f32; 8]], lo: [f32; 3], hi: [f32; 
         let (mask, base) = unsafe {
             let base = segments.as_ptr().add(i).cast::<f32>();
             let idx = _mm512_set_epi32(
-                15 * 8, 14 * 8, 13 * 8, 12 * 8, 11 * 8, 10 * 8, 9 * 8, 8 * 8, 7 * 8, 6 * 8, 5 * 8, 4 * 8,
-                3 * 8, 2 * 8, 1 * 8, 0,
+                120, 112, 104, 96, 88, 80, 72, 64, 56, 48, 40, 32, 24, 16, 8, 0,
             );
             let field = |off: i32| {
                 let idx = _mm512_add_epi32(idx, _mm512_set1_epi32(off));
@@ -1082,6 +1084,7 @@ pub(crate) fn clear_slots(slots: &mut [u32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::incompatible_msrv)] // as above: runtime-gated AVX-512, pinned toolchain is newer than the MSRV
 #[target_feature(enable = "avx512bw")]
 unsafe fn clear_slots_wide(slots: &mut [u32]) {
     use std::arch::x86_64::*;

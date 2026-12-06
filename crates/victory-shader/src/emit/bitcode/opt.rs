@@ -334,7 +334,7 @@ impl Module {
         let is_header = |b: usize, tree: &Tree| {
             tree.preds[b].iter().any(|&p| dom[b][p] && p != b) || {
                 // A back edge comes from a block the header dominates.
-                tree.preds[b].iter().any(|&p| p == b)
+                tree.preds[b].contains(&b)
             }
         };
         for h in 0..self.blocks.len() {

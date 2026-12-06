@@ -74,6 +74,6 @@ mod tests {
         bytes[4..8].copy_from_slice(&STOCK_SCENE_UNITS.to_le_bytes());
         assert!(patch_scene_pool(&mut bytes, 4, 1600));
         assert_eq!(read_u32(&bytes, 4), Some(1600 * 16));
-        assert!(!patch_scene_pool(&mut vec![0u8; 64], 4, 1600));
+        assert!(!patch_scene_pool(&mut [0u8; 64], 4, 1600));
     }
 }

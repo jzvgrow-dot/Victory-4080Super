@@ -1739,15 +1739,13 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     };
     // Decoded-stream cache: a pure-zlib request the title repeats is
     // served from the kept decoded bytes instead of inflating again.
-    if tables.is_none() && options & ZLIB != 0 {
-        if let Some(bytes) = decoded_cache_get(request) {
-            return into_destination(request, size, |out| {
-                let n = bytes.len().min(out.len());
-                out[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
-            })
-            .map_err(|hr| fail(hr, "zlib"));
-        }
+    if tables.is_none() && options & ZLIB != 0 && let Some(bytes) = decoded_cache_get(request) {
+        return into_destination(request, size, |out| {
+            let n = bytes.len().min(out.len());
+            out[..n].copy_from_slice(&bytes[..n]);
+            Ok(n)
+        })
+        .map_err(|hr| fail(hr, "zlib"));
     }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.

@@ -357,6 +357,7 @@ pub(crate) fn waiting() -> u64 {
 }
 
 /// Graphics pipelines dropped on budget exhaustion since the last call.
+#[allow(dead_code)]
 pub(crate) fn take_pso_budget_skips() -> u64 {
     crate::submission::take_pso_budget_skips()
 }

@@ -7,6 +7,8 @@
 //! its decision is counted, and the existing path runs until the switch
 //! is turned on.
 
+#![allow(dead_code)] // switchboard: switches and decision helpers land ahead of the call-site gates that consult them
+
 use std::cell::Cell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -100,9 +102,7 @@ pub(crate) fn guard_batch(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     sorted.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::new();
     for r in sorted {
-        if let Some(last) = out.last_mut() {
-            if r.0 <= last.1 { last.1 = last.1.max(r.1); continue; }
-        }
+        if let Some(last) = out.last_mut() && r.0 <= last.1 { last.1 = last.1.max(r.1); continue; }
         out.push(r);
     }
     out
@@ -181,9 +181,7 @@ pub(crate) fn coalesce_runs(blocks: &[usize]) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
     for b in sorted {
         if !unguard_runs_on() { out.push(b..b + 1); continue; }
-        if let Some(last) = out.last_mut() {
-            if b == last.end { last.end = b + 1; continue; }
-        }
+        if let Some(last) = out.last_mut() && b == last.end { last.end = b + 1; continue; }
         out.push(b..b + 1);
     }
     out
@@ -314,7 +312,7 @@ pub(crate) fn texture_backoff_on() -> bool { on("VICTORY_TEXTURE_BACKOFF") }
 pub(crate) fn texture_backoff_skip(unchanged_turns: u32, turn: u64) -> bool {
     if !texture_backoff_on() || unchanged_turns < 4 { return false; }
     let every = env_u64("VICTORY_TEXTURE_BACKOFF_EVERY", 2).max(1);
-    let skip = turn % every != 0;
+    let skip = !turn.is_multiple_of(every);
     if skip { count(C_TEXTURE_BACKOFF_SKIP, 1); }
     skip
 }
@@ -439,7 +437,7 @@ pub(crate) fn ask_fast_reset() -> bool {
 pub(crate) fn texture_turns_on() -> bool { on("VICTORY_TEXTURE_TURNS") }
 pub(crate) fn texture_turn_due(slot: usize, frame: u64, unchanged_frames: u64) -> bool {
     if !texture_turns_on() || unchanged_frames < 64 { return true; }
-    let due = (frame + slot as u64) % 4 == 0;
+    let due = (frame + slot as u64).is_multiple_of(4);
     if !due { count(C_TEXTURE_TURN_SKIP, 1); }
     due
 }

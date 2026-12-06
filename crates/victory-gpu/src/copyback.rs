@@ -8,6 +8,8 @@
 //! pattern: `VICTORY_*` environment variables read once, `0` always
 //! turns a switch off.
 
+#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -37,14 +39,19 @@ pub(crate) fn value(name: &str, default: u64) -> u64 {
 pub(crate) struct Counters {
     pub landed_from_bar: AtomicU64,
     pub masked_patches: AtomicU64,
+    #[allow(dead_code)] // switchboard helper: consulted when its switch is on
     pub masked_patch_bytes_saved: AtomicU64,
+    #[allow(dead_code)] // switchboard counter: read by the counter dump when its mechanism runs
     pub readback_pool_hits: AtomicU64,
+    #[allow(dead_code)] // switchboard counter: read by the counter dump when its mechanism runs
     pub readback_pool_misses: AtomicU64,
     pub zero_staging_skips: AtomicU64,
     pub hash_backoff_skips: AtomicU64,
     pub diff_pages_sent: AtomicU64,
+    #[allow(dead_code)] // switchboard counter: read by the counter dump when its mechanism runs
     pub diff_pages_skipped: AtomicU64,
     pub fetch_guard_waits: AtomicU64,
+    #[allow(dead_code)] // switchboard counter: read by the counter dump when its mechanism runs
     pub scoped_flush_hits: AtomicU64,
     pub texback_card_direct: AtomicU64,
     pub gpu_resident_faults: AtomicU64,
@@ -229,6 +236,7 @@ pub(crate) fn unwatched_diff() -> bool {
 /// Whether the unwatched diff runs as a single pass that both finds
 /// and sends differing pages (`VICTORY_UNWATCHED_ONEPASS`, off unless
 /// `1`); when off, the plan is made first and then executed.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn unwatched_onepass() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_UNWATCHED_ONEPASS", false))
@@ -243,6 +251,7 @@ pub(crate) fn copy_diff() -> bool {
 
 /// Whether bytes already copied back are kept out of later sends of
 /// the same range (`VICTORY_COPYBACK_KEEP_COPIED`, off unless `1`).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn copyback_keep_copied() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_COPYBACK_KEEP_COPIED", false))
@@ -347,11 +356,13 @@ pub(crate) fn bar_budget() -> u64 {
 /// placement (`VICTORY_PC_MEMORY_BAR_COPIED`, on unless `0` when the
 /// lane is on) and whether BAR room is tried before other placement
 /// (`VICTORY_PC_MEMORY_BAR_FIRST`, off unless `1`).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn bar_copied() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_PC_MEMORY_BAR_COPIED", true))
 }
 
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn bar_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_PC_MEMORY_BAR_FIRST", false))
@@ -500,12 +511,13 @@ pub(crate) fn texture_hash_backoff() -> u64 {
 /// `backoff` checks.
 pub(crate) fn hash_due(unchanged_run: u64) -> bool {
     let backoff = texture_hash_backoff();
-    unchanged_run == 0 || unchanged_run % backoff == 0
+    unchanged_run == 0 || unchanged_run.is_multiple_of(backoff)
 }
 
 /// Whether alias copies take the direct path (`VICTORY_ALIAS_DIRECT`,
 /// on unless `0`): a copy between two views of one allocation is done
 /// as one direct copy instead of through a staging buffer.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn alias_direct() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_ALIAS_DIRECT", true))
@@ -527,11 +539,13 @@ pub(crate) fn relay_each() -> bool {
 /// lands (`VICTORY_COPY_AFTER_LANDING`, off unless `1`), with
 /// ahead copies (`VICTORY_COPY_AHEAD`, count of flights, default 0)
 /// let through only where a per-piece miss check follows them.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn copy_after_landing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_COPY_AFTER_LANDING", false))
 }
 
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn copy_ahead() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| value("VICTORY_COPY_AHEAD", 0))
@@ -569,6 +583,7 @@ pub(crate) fn fetch_guard() -> bool {
 /// Whether fetches run on a dedicated copy queue (`VICTORY_QUEUE2`;
 /// `0`/unset: the ordinary queue, other values name how many copy
 /// queues to keep).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn queue2() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| value("VICTORY_QUEUE2", 0))
@@ -577,6 +592,7 @@ pub(crate) fn queue2() -> u64 {
 /// Whether a copy into title memory flushes only the pending
 /// refreshes it overlaps (`VICTORY_SCOPED_FLUSH`, off unless `1`)
 /// instead of every pending refresh.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn scoped_flush() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_SCOPED_FLUSH", false))
@@ -584,11 +600,12 @@ pub(crate) fn scoped_flush() -> bool {
 
 /// The pending refreshes a copy of `[at, at+len)` must flush under
 /// scoped flushing: those overlapping the copy's range.
-pub(crate) fn flush_overlaps<'a>(
-    pending: &'a [(usize, usize)],
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
+pub(crate) fn flush_overlaps(
+    pending: &[(usize, usize)],
     at: usize,
     len: usize,
-) -> Vec<&'a (usize, usize)> {
+) -> Vec<&(usize, usize)> {
     let end = at.saturating_add(len);
     pending.iter().filter(|&&(a, b)| a < end && at < b).collect()
 }
@@ -648,6 +665,7 @@ pub(crate) fn copies_from_place() -> bool {
     *ON.get_or_init(|| cached("VICTORY_COPIES_FROM_PLACE", false))
 }
 
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn order_epochs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_ORDER_EPOCHS", true))
@@ -720,6 +738,7 @@ pub(crate) fn note_written_buffer(start: u64, len: u64) {
 }
 
 /// Whether `address` lies inside a noted card-written placed buffer.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn routes_to_written_buffer(address: u64) -> bool {
     PLACED_WRITTEN
         .lock()
@@ -734,6 +753,7 @@ pub(crate) fn routes_to_written_buffer(address: u64) -> bool {
 
 /// Whether gather-local copies are on (`VICTORY_CARD_GATHER_LOCAL`,
 /// off unless `1`).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn card_gather_local() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_CARD_GATHER_LOCAL", false))
@@ -741,6 +761,7 @@ pub(crate) fn card_gather_local() -> bool {
 
 /// The used slots of a gather of `slots` slots whose used flags are
 /// `used`: the ranges the copy engine must move, coalesced.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn used_ranges(used: &[bool]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut at = 0;
@@ -764,6 +785,7 @@ pub(crate) fn used_ranges(used: &[bool]) -> Vec<(usize, usize)> {
 
 /// Whether landings spare lately written slots
 /// (`VICTORY_LAND_SPARES_SLOTS`, off unless `1`).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn land_spares_slots() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_LAND_SPARES_SLOTS", false))
@@ -771,6 +793,7 @@ pub(crate) fn land_spares_slots() -> bool {
 
 /// The slots of `[start, start+len)` a landing may write: those not in
 /// `lately_written` (sorted slot indices).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn landable_slots(start: usize, len: usize, lately_written: &[usize]) -> Vec<usize> {
     (start..start.saturating_add(len)).filter(|slot| lately_written.binary_search(slot).is_err()).collect()
 }
@@ -802,6 +825,7 @@ pub(crate) fn texback_card_direct() -> bool {
 /// Whether bake waits are scoped to the serials a bake names
 /// (`VICTORY_BAKE_WAIT_SERIALS`, off unless `1`) instead of a global
 /// upload wait.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn bake_wait_serials() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_BAKE_WAIT_SERIALS", false))
@@ -809,6 +833,7 @@ pub(crate) fn bake_wait_serials() -> bool {
 
 /// Whether pending news (sorted `(start, end)` ranges) touches any of
 /// a bake's slots (sorted `(start, end)` ranges).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn news_touches_slots(news: &[(u64, u64)], slots: &[(u64, u64)]) -> bool {
     news.iter().any(|&(a, b)| slots.iter().any(|&(c, d)| a < d && c < b))
 }
@@ -833,11 +858,13 @@ pub(crate) fn back_own_view() -> bool {
 /// Whether covered refreshes are skipped (`VICTORY_COVERED_REFRESH`,
 /// off unless `1`) and title spans tracked (`VICTORY_TITLE_SPANS`,
 /// off unless `1`).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn covered_refresh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_COVERED_REFRESH", false))
 }
 
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn title_spans() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_TITLE_SPANS", false))
@@ -846,6 +873,7 @@ pub(crate) fn title_spans() -> bool {
 /// The part of `[at, end)` not covered by `covered` (sorted,
 /// coalesced `(start, end)` ranges): the hull a later refresh still
 /// has to take.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn uncovered(at: usize, end: usize, covered: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut at = at;
@@ -954,12 +982,14 @@ pub(crate) fn forget_takings(allocation: u64) {
 /// The page-buffer mode (`VICTORY_PAGE_BUFFERS`; unset: the tree's
 /// existing behaviour, `3`: windows written straight into their
 /// tiles).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn page_buffers_mode() -> Option<u64> {
     static MODE: OnceLock<Option<u64>> = OnceLock::new();
     *MODE.get_or_init(|| std::env::var("VICTORY_PAGE_BUFFERS").ok().and_then(|v| v.trim().parse::<u64>().ok()))
 }
 
 /// Whether mode 3 is selected.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn page_buffers_straight() -> bool {
     page_buffers_mode() == Some(3)
 }
@@ -970,6 +1000,7 @@ pub(crate) fn page_buffers_straight() -> bool {
 
 /// Whether pooled write-back scratch is on (`VICTORY_SCRATCH_PLACED`,
 /// off unless `1`).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn scratch_placed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_SCRATCH_PLACED", false))
@@ -988,6 +1019,7 @@ pub(crate) fn detile_pooled_staging() -> bool {
 
 /// The send-run batching threshold in bytes (`VICTORY_SEND_RUNS`;
 /// `0`/unset: no batching).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn send_runs() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| value("VICTORY_SEND_RUNS", 0))
@@ -995,6 +1027,7 @@ pub(crate) fn send_runs() -> u64 {
 
 /// Batch `(offset, len)` send runs: consecutive runs whose gap is at
 /// most `threshold` bytes merge into one run.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn batch_send_runs(runs: &[(usize, usize)], threshold: usize) -> Vec<(usize, usize)> {
     let mut out: Vec<(usize, usize)> = Vec::new();
     for &(at, len) in runs {
@@ -1017,11 +1050,13 @@ pub(crate) fn batch_send_runs(runs: &[(usize, usize)], threshold: usize) -> Vec<
 /// Whether partial texture deltas are on (`VICTORY_PARTIAL_DELTA`,
 /// off unless `1`) and baked deltas likewise (`VICTORY_BAKE_DELTA`,
 /// off unless `1`).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn partial_delta() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_PARTIAL_DELTA", false))
 }
 
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn bake_delta() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_BAKE_DELTA", false))
@@ -1029,6 +1064,7 @@ pub(crate) fn bake_delta() -> bool {
 
 /// The levels of a texture whose hashes changed, given the previous
 /// and current per-level hashes.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn changed_levels(before: &[u64], now: &[u64]) -> Vec<usize> {
     now.iter()
         .enumerate()
@@ -1074,6 +1110,7 @@ pub(crate) fn rebar_kind(kind: &str, room: bool) -> bool {
 
 /// Whether the decoded-stream cache is on (`VICTORY_DECODED_CACHE`,
 /// off unless `1`).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn decoded_cache() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_DECODED_CACHE", false))
@@ -1081,6 +1118,7 @@ pub(crate) fn decoded_cache() -> bool {
 
 /// Whether a cache of `current` bytes may grow by `more`, given the
 /// memory actually available (not commit or pagefile room).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn decoded_cache_may_grow(current: u64, more: u64, available: u64) -> bool {
     decoded_cache() && more <= available && current.saturating_add(more) / 4 <= available
 }
@@ -1092,6 +1130,7 @@ pub(crate) fn decoded_cache_may_grow(current: u64, more: u64, available: u64) ->
 
 /// Whether the scratch UAV pool is on (`VICTORY_UAV_POOL`, off unless
 /// `1`).
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn uav_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cached("VICTORY_UAV_POOL", false))
@@ -1099,6 +1138,7 @@ pub(crate) fn uav_pool() -> bool {
 
 /// Whether a pooled scratch buffer whose last use was fenced at
 /// `used_fence` may be handed out again at `completed_fence`.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn uav_reusable(used_fence: u64, completed_fence: u64) -> bool {
     uav_pool() && completed_fence >= used_fence
 }
@@ -1139,6 +1179,7 @@ pub(crate) fn near() -> bool {
 }
 
 /// The hot-window budget in bytes.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn near_budget() -> u64 {
     static BUDGET: OnceLock<u64> = OnceLock::new();
     *BUDGET.get_or_init(|| match std::env::var("VICTORY_NEAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
@@ -1163,6 +1204,7 @@ pub(crate) fn note_window_use(start: u64, len: u64) {
 /// size-weighted use is at least 64 MiB of reads and the promoted
 /// set is within budget. Promoted windows are noted so the budget
 /// accounting holds.
+#[allow(dead_code)] // switchboard helper: consulted when its switch is on
 pub(crate) fn near_promoted(start: u64, len: u64) -> bool {
     static PROMOTED: std::sync::LazyLock<std::sync::Mutex<(u64, std::collections::HashSet<u64>)>> =
         std::sync::LazyLock::new(|| std::sync::Mutex::new((0, std::collections::HashSet::new())));

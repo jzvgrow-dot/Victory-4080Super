@@ -504,7 +504,7 @@ fn fixed_trips(p: &Program) -> HashMap<usize, u32> {
                 let Fields::Sop { src, imm, .. } = &i.fields else {
                     continue;
                 };
-                if !src.iter().any(|o| *o == want) {
+                if !src.contains(&want) {
                     continue;
                 }
                 let k = src.iter().find_map(|o| match o {

@@ -792,10 +792,6 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    card_for_logical(size, size)
-}
-
 /// [`card_for`], with the buffer's logical length: admission tests the
 /// logical length against the card-copy minimum and holds back part of
 /// the copy quota for large buffers (`crate::copyback::admit_card_copy`).
