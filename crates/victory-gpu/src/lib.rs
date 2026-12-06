@@ -150,6 +150,11 @@ mod ab;
 mod tdr;
 #[cfg(windows)]
 mod texture;
+/// Texture and VRAM policies for the resource, pool, texture, tiles and
+/// residency paths (switches, rescaled thresholds, pure decisions).
+/// Consulted from those paths; the rest is the policy surface they read.
+#[allow(dead_code)]
+mod texabsorb;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
