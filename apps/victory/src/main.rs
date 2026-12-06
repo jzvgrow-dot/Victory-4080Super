@@ -185,6 +185,9 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Print the F1 menu's rows as JSON, for an external launcher.
+    #[cfg(windows)]
+    MenuItems,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -262,7 +265,7 @@ fn main() -> Result<()> {
         Command::Shaders { paths, jobs, list, if_needed } => translate::precompile(paths, jobs, list, if_needed),
         #[cfg(windows)]
         Command::Warm { jobs, batch_size, normal_priority, limit, again, used, these } => {
-            warm::run(jobs, batch_size, normal_priority, limit, again, used, these)
+            warm::run(jobs, batch_size, normal_priority, limit, again, used || victory_hle::tail_switches::preload_quick(), these)
         }
         Command::Run {
             exe,
@@ -278,6 +281,8 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::MenuItems => { println!("{}", victory_hle::menu_items_json()); Ok(()) },
     }
 }
 

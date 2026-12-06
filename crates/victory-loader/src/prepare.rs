@@ -108,6 +108,21 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         }
     }
 
+    // Heap budgets (off by default): patch only sites that still hold
+    // the stock values, and refuse the whole enlargement otherwise.
+    let (rt_mb, scene_mb) = crate::heap_budget::asked();
+    if rt_mb > 0 {
+        match info.rva_to_file_offset(crate::heap_budget::RT_HEAP_OFFSET as u32) {
+            Some(at) if crate::heap_budget::patch_rt_heap(&mut bytes, at as usize, rt_mb) => {
+                tracing::info!(rt_mb, "heap budget: render-target heap enlarged");
+            }
+            _ => tracing::warn!(rt_mb, "heap budget: render-target site is not the stock image; not patched"),
+        }
+    }
+    if scene_mb > 0 {
+        tracing::warn!(scene_mb, "heap budget: scene-pool enlargement needs its relocated array site; not patched in this pass");
+    }
+
     Ok(PreparedImage {
         info,
         bytes,

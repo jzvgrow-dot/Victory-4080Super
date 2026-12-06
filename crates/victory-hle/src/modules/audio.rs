@@ -326,6 +326,8 @@ const INPUT_INVALID: u32 = 4;
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// When the input last ran dry, for the hold before a cold restart.
+    starved_since: Option<Instant>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -424,6 +426,7 @@ impl Xma {
         dump_input(index, context);
         *slot = Some(Voice {
             decoder: None,
+            starved_since: None,
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
@@ -516,6 +519,20 @@ fn pump(context: Context, voice: &mut Voice) {
     if size == 0 {
         return;
     }
+    // Decode ahead of the ring: fill the PCM queue to the buffer target
+    // before publishing blocks, so a busy machine does not starve the
+    // ring between decoding passes. Refill happens here, at read time,
+    // because advance_read wakes the decoder thread into this pump.
+    {
+        const RATES: [usize; 4] = [24_000, 32_000, 44_100, 48_000];
+        let rate = RATES[context.field(1, 27, 2) as usize];
+        let target = rate * audio_buffer_ms() as usize / 1000 * context.channels();
+        let mut guard = 0;
+        while voice.pcm.len() < target && !voice.ended && guard < 64 {
+            guard += 1;
+            if !decode(context, voice) { break; }
+        }
+    }
     while context.field(1, 31, 1) == 1 {
         // A skipped frame or an input boundary can advance the decoder without
         // producing samples. Publish only complete blocks, except the final
@@ -563,7 +580,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         // The title can refill either input while the context stays enabled.
         // Flush the previous tail once and leave the ring idle until a valid
         // buffer is published. The decoder resets its overlap when flushed.
-        if valid == 0 {
+        if valid == 0 || !xma_refill() {
             return false;
         }
         voice.ended = false;
@@ -571,11 +588,24 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             context.set_field(2, 26, 6, 0);
         }
     }
+    if valid != 0 { voice.starved_since = None; }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
-            // Out of input: the overlap tail, then nothing.
+            // Out of input. Hold first: if the title refills within the
+            // hold window the stream continues without a cold restart
+            // (no tail flush, no overlap reset).
+            let hold = xma_hold_ms();
+            if hold > 0 {
+                match voice.starved_since {
+                    None => { voice.starved_since = Some(Instant::now()); return false; }
+                    Some(since) if since.elapsed().as_millis() < u128::from(hold) => return false,
+                    _ => {}
+                }
+            }
+            voice.starved_since = None;
+            // Out of input, past the hold: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
                 let mut tail = Vec::new();
                 decoder.flush(&mut tail);
@@ -682,6 +712,51 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+// Ring-keeping: keep the title's audio rings full when every core is
+// busy. On by default; each piece has its own `=0` kill switch.
+
+/// The decode thread runs in the time-critical class
+/// (`VICTORY_AUDIO_PRIORITY=0` restores the default class).
+pub(crate) fn audio_priority() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AUDIO_PRIORITY").is_none_or(|v| v != "0"))
+}
+
+/// Milliseconds of PCM decoded ahead of each ring, refilled at once when
+/// the title reads (`VICTORY_AUDIO_BUFFER_MS`, default 60, cap 500).
+pub(crate) fn audio_buffer_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_AUDIO_BUFFER_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60).min(500))
+}
+
+/// How long a stream whose input ran dry waits for a refill before it
+/// restarts cold (`VICTORY_XMA_HOLD_MS`, default 50, cap 1000; 0 is the
+/// old immediate cold restart).
+pub(crate) fn xma_hold_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_XMA_HOLD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50).min(1000))
+}
+
+/// A voice whose input ran out plays on when the title refills it
+/// (`VICTORY_XMA_REFILL=0` restores ending at the first dry input).
+pub(crate) fn xma_refill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_REFILL").is_none_or(|v| v != "0"))
+}
+
+/// Async audio offload gates (default off): Opus decode and FFT
+/// convolution work on worker threads instead of the title's mixer
+/// thread. The XMA pump threads below are the workers these gates add
+/// to; the APU/DSP result-order contracts stay synchronous while off.
+pub(crate) fn apu_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_APU_ASYNC").is_some_and(|v| v == "1"))
+}
+pub(crate) fn dsp_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_ASYNC").is_some_and(|v| v == "1"))
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -691,6 +766,22 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    if audio_priority() {
+                        // SAFETY: our own thread; the time-critical class.
+                        unsafe {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                        }
+                    }
+                    if apu_async() || dsp_async() {
+                        // A second pump thread: voices carry their own
+                        // locks, so two pumps never decode one voice at
+                        // the same time.
+                        let _ = std::thread::Builder::new().name("victory audio worker".into()).spawn(|| loop {
+                            xma().pump();
+                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        });
+                    }
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.

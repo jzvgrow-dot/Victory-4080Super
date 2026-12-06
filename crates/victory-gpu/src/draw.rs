@@ -4287,7 +4287,15 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                // A slot a shader picks by root-constant index is made
+                // here too, at the dispatch that picks it: an unmade
+                // slot read as zeros can loop a compute pass and hang
+                // the device (VICTORY_DISPATCH_MAKE_SLOTS=0 restores
+                // making only the named entries).
+                for k in (0..n).filter(|&k| {
+                    n <= 64 || group.entry(k).is_some()
+                        || (crate::tail::dispatch_make_slots() && selected.contains(&k))
+                }) {
                     host.slot_tabled(title + k);
                 }
             }

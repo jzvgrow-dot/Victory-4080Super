@@ -131,6 +131,35 @@ const ACTIONS: [&str; 5] = [
     "CLOSE",
 ];
 
+/// Every menu row as JSON, for an external launcher sharing this file of
+/// settings: variable, label, the values with their shown names, and
+/// whether a change applies at once.
+pub fn menu_items_json() -> String {
+    let mut out = String::from("[");
+    for (i, item) in ITEMS.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        out.push_str(&format!("{{\"var\":\"{}\",\"name\":\"{}\",\"live\":{},\"values\":[", item.var, item.label, item.live));
+        for (j, (v, label)) in item.values.iter().enumerate() {
+            if j > 0 { out.push(','); }
+            out.push_str(&format!("{{\"value\":\"{v}\",\"name\":\"{label}\"}}"));
+        }
+        out.push_str("]}");
+    }
+    out.push(']');
+    out
+}
+
+/// When VICTORY_MENU_RESTART_FILE is set, a restart action writes its
+/// word (`play`, `preload` or `clear`) to that file instead of starting
+/// a launcher itself; the waiting launcher performs it and relaunches.
+fn restart_file_word(word: &str) -> bool {
+    let Some(path) = std::env::var_os("VICTORY_MENU_RESTART_FILE") else { return false; };
+    match std::fs::write(&path, word) {
+        Ok(()) => { tracing::info!(word, path = %std::path::Path::new(&path).display(), "settings menu: restart file written"); true }
+        Err(e) => { tracing::warn!(error = %e, "settings menu: restart file not written"); false }
+    }
+}
+
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
 }
@@ -408,6 +437,14 @@ impl Menu {
     /// ends this run. `preload`: the launcher makes every shader first
     /// (`VICTORY_PRELOAD=1`, for that start alone).
     fn restart(&mut self, preload: bool) {
+        if restart_file_word(if preload { "preload" } else { "play" }) {
+            // SAFETY: as in the launcher restart below: nothing left to save.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                TerminateProcess(GetCurrentProcess(), 0);
+            }
+            std::process::exit(0);
+        }
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;

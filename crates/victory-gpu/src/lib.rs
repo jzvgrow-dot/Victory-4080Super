@@ -67,7 +67,9 @@ pub mod framegen;
 pub mod streamline;
 pub mod menu;
 #[cfg(windows)]
-pub use menu::{menu_open, set_menu_open};
+pub mod tail;
+#[cfg(windows)]
+pub use menu::{menu_items_json, menu_open, set_menu_open};
 /// No menu off Windows: the title never sees one, so input is never
 /// suppressed there.
 #[cfg(not(windows))]

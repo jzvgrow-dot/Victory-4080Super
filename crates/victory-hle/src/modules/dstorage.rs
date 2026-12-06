@@ -1734,7 +1734,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = retained_buffer(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
@@ -1823,9 +1823,21 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    let path = std::env::var_os("VICTORY_BCPACK_TABLES")
-        .ok_or("set VICTORY_BCPACK_TABLES to the path of your local BCPack format tables")?;
-    read_bcpack_tables(std::path::Path::new(&path))
+    // The embedded constant tables first when a build carries them, then
+    // an explicit path, then a tables file beside the executable.
+    if let Ok(tables) = Tables::builtin() {
+        return Ok(tables);
+    }
+    if let Some(path) = std::env::var_os("VICTORY_BCPACK_TABLES") {
+        return read_bcpack_tables(std::path::Path::new(&path));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let beside = exe.with_file_name("bcpack-tables.bin");
+        if beside.is_file() {
+            return read_bcpack_tables(&beside);
+        }
+    }
+    Err("no BCPack tables: none embedded, VICTORY_BCPACK_TABLES unset, and no bcpack-tables.bin beside the executable".into())
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -1841,6 +1853,32 @@ fn use_bcpack_tables(dir: std::path::PathBuf) {
 fn load_bcpack_tables() -> Result<Tables, String> {
     let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
     read_bcpack_tables(&dir.join("tables.bin"))
+}
+
+/// The texture unpacker's intermediate buffer: kept between requests
+/// (and returned to a small pool on drop is unnecessary here - the
+/// buffer is thread-local) when `VICTORY_DSTORAGE_BUFFERS` is on, so a
+/// world load does not allocate and free it per request.
+fn retained_buffer(size: usize) -> Vec<u8> {
+    thread_local! {
+        static KEPT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if victory_gpu::tail::dstorage_buffers_retain() {
+        KEPT.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            if kept.capacity() >= size {
+                let mut buf = std::mem::take(&mut *kept);
+                buf.clear();
+                buf.resize(size, 0);
+                // The caller owns it for this request; the next request
+                // allocates a fresh retained buffer if this one is gone.
+                return buf;
+            }
+            vec![0; size]
+        })
+    } else {
+        vec![0; size]
+    }
 }
 
 fn read_bcpack_tables(path: &std::path::Path) -> Result<Tables, String> {

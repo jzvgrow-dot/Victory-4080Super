@@ -893,6 +893,18 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             return r;
         }
     }
+    // The title's ring allocator answers a full ring with a debugger
+    // break and a retry; with no debugger attached the break would end
+    // the run. Stepping over it (VICTORY_RETRY_BREAK=1; off by default -
+    // our crash family is a different site) lets the retry run.
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == 0x8000_0003u32 as i32
+        && std::env::var_os("VICTORY_RETRY_BREAK").is_some_and(|v| v == "1")
+    {
+        // SAFETY: the faulting thread's context; int3 is one byte.
+        unsafe { (*(*info).ContextRecord).Rip += 1 };
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION

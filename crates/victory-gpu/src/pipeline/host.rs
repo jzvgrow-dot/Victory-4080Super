@@ -1039,7 +1039,7 @@ fn root_signature(
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
-    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+    let make = |flags| D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
             Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
@@ -1047,13 +1047,23 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };
-    serialize_root_signature(device, &desc)
+    let full = input
+        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    // A runtime older than heap direct indexing refuses the full flags
+    // with E_INVALIDARG; retry without them rather than losing every
+    // pipeline (VICTORY_ROOTSIG_FLAG_DROP=0 keeps the hard failure).
+    match serialize_root_signature(device, &make(full)) {
+        Err(e) if crate::tail::on_unless_zero("VICTORY_ROOTSIG_FLAG_DROP") => {
+            tracing::warn!(error = %e, "root signature: retrying without heap direct indexing flags");
+            serialize_root_signature(device, &make(input))
+        }
+        other => other,
+    }
 }
 
 fn serialize_root_signature(
