@@ -65,6 +65,7 @@ pub mod frame;
 pub mod framegen;
 #[cfg(windows)]
 pub mod streamline;
+pub mod hwrt;
 pub mod menu;
 #[cfg(windows)]
 pub mod tail;
