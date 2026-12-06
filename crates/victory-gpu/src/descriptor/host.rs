@@ -2001,7 +2001,10 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             .unwrap_or(DYNAMIC << 2)
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        // A capped host reserves the dynamic count plus half again
+        // (393,216 at the standing count): the count alone dropped
+        // draws during streaming, seen as see-through patches.
+        return crate::texabsorb::capped_dynamic_reserve(DYNAMIC);
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
