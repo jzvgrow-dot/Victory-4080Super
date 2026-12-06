@@ -1401,6 +1401,7 @@ mod tests {
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
+            starved_since: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
