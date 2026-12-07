@@ -730,11 +730,11 @@ pub(crate) fn audio_buffer_ms() -> u64 {
 }
 
 /// How long a stream whose input ran dry waits for a refill before it
-/// restarts cold (`VICTORY_XMA_HOLD_MS`, default 50, cap 1000; 0 is the
-/// old immediate cold restart).
+/// restarts cold (`VICTORY_XMA_HOLD_MS`, default 0 = the shipped
+/// immediate cold restart, cap 1000; set it to opt into the hold).
 pub(crate) fn xma_hold_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| std::env::var("VICTORY_XMA_HOLD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50).min(1000))
+    *MS.get_or_init(|| std::env::var("VICTORY_XMA_HOLD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(1000))
 }
 
 /// A voice whose input ran out plays on when the title refills it
