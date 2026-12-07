@@ -897,6 +897,60 @@ impl Memory {
             if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
                 let page = word / PAGE;
                 self.bring(page, page + 1);
+                Self::probe_tlas(word);
+                if word != page * PAGE {
+                    Self::probe_tlas(page * PAGE);
+                }
+            }
+        }
+    }
+
+    /// Brief 78 Step 0 census probe (log-only, behind
+    /// `VICTORY_HW_RT_TLAS`): a named structure may be a top-level
+    /// instance array. Both recorded census shapes fit in one page
+    /// (962 descriptors = 61,632 bytes with the header; 731 = 46,848),
+    /// so the page at `at` is read through the kernel copy and offered
+    /// to the TLAS ingest parser for the two recorded counts — but
+    /// only when the bytes look like an instance array first: a title
+    /// address in the header's root slot (dword 12) and at least half
+    /// the descriptors carrying a title address at byte offset 56.
+    /// The parser's own gated line is the census evidence. Nothing is
+    /// inserted into any scene and no frame output changes; each
+    /// address is probed at most once per run.
+    fn probe_tlas(at: u64) {
+        if !crate::hwrt::tlas_enabled() {
+            return;
+        }
+        static PROBED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+            std::sync::OnceLock::new();
+        let probed = PROBED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let Ok(mut probed) = probed.lock() else {
+            return;
+        };
+        if !probed.insert(at) {
+            return;
+        }
+        drop(probed);
+        let mut bytes = vec![0u8; PAGE as usize];
+        crate::host::copy_mapped(bytes.as_mut_ptr(), at as *const u8, PAGE as usize, false);
+        for count in [962usize, 731] {
+            let need = crate::hwrt::HEADER_BYTES + count * crate::hwrt::INSTANCE_BYTES;
+            let root = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+            if !(1 << 32..1 << 37).contains(&root) {
+                continue;
+            }
+            let live = (0..count)
+                .filter(|&i| {
+                    let off = crate::hwrt::HEADER_BYTES
+                        + i * crate::hwrt::INSTANCE_BYTES
+                        + crate::hwrt::BLAS_OFFSET;
+                    let blas = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                    blas != 0 && (1 << 32..1 << 37).contains(&blas)
+                })
+                .count();
+            if live * 2 >= count {
+                let _ = crate::hwrt::InstanceArray::parse(&bytes[..need], count);
+                return;
             }
         }
     }
