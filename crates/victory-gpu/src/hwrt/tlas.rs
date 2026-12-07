@@ -85,6 +85,17 @@ pub struct InstanceArray {
     pub instances: Vec<Instance>,
 }
 
+/// The recorded census shapes (Brief 78 Step 0): the main instance
+/// array carries 962 descriptors, the sentinel array 731. Any other
+/// count is a shape the census did not record.
+pub fn shape_name(count: usize) -> &'static str {
+    match count {
+        962 => "main-962",
+        731 => "sentinel-731",
+        _ => "other",
+    }
+}
+
 impl InstanceArray {
     pub fn parse(bytes: &[u8], count: usize) -> Option<InstanceArray> {
         if bytes.len() < HEADER_BYTES + count * INSTANCE_BYTES {
@@ -99,7 +110,23 @@ impl InstanceArray {
             let at = HEADER_BYTES + i * INSTANCE_BYTES;
             instances.push(Instance::parse(&bytes[at..at + INSTANCE_BYTES])?);
         }
-        Some(InstanceArray { root, instances })
+        let array = InstanceArray { root, instances };
+        if super::tlas_enabled() {
+            // One line per ingested array, only under the TLAS switch:
+            // the Step 0 census reads instance count, shape class, and
+            // the offset-56 BLAS check (nonzero addresses read at byte
+            // offset 56 of each descriptor) straight from this line.
+            let blas_live = array.instances.iter().filter(|i| i.blas != 0).count();
+            tracing::info!(
+                target: "hwrt",
+                instances = array.instances.len(),
+                shape = shape_name(array.instances.len()),
+                root = format_args!("{:#x}", array.root),
+                blas_at_offset56_live = blas_live,
+                "hwrt tlas ingest"
+            );
+        }
+        Some(array)
     }
 }
 
@@ -270,7 +297,20 @@ impl Scene {
             } else {
                 None
             }
-        })?;
+        });
+        let Some(addr) = addr else {
+            if super::tlas_enabled() {
+                tracing::warn!(
+                    target: "hwrt",
+                    console = format_args!("{console_addr:#x}"),
+                    bytes,
+                    arena_used = arena.used(),
+                    arena_cap = arena.cap(),
+                    "hwrt tlas build refused: arena full"
+                );
+            }
+            return None;
+        };
         let _ = charged;
         let scratch = self.scratch.take(scratch_bytes).unwrap_or_else(|| {
             if arena.charge(scratch_bytes) {
@@ -290,6 +330,17 @@ impl Scene {
                 positions: Vec::new(),
             },
         );
+        if super::tlas_enabled() {
+            tracing::info!(
+                target: "hwrt",
+                console = format_args!("{console_addr:#x}"),
+                host = format_args!("{addr:#x}"),
+                bytes,
+                scratch,
+                scene_len = self.entries.len(),
+                "hwrt tlas build"
+            );
+        }
         Some(addr)
     }
 
@@ -389,6 +440,14 @@ mod tests {
         assert_eq!(array.instances[0].transform[11], 7.0);
         assert!(InstanceArray::parse(&bytes, 3).is_none());
         assert!(InstanceArray::parse(&bytes[..40], 0).is_none());
+    }
+
+    #[test]
+    fn shape_names_match_the_recorded_census() {
+        assert_eq!(shape_name(962), "main-962");
+        assert_eq!(shape_name(731), "sentinel-731");
+        assert_eq!(shape_name(0), "other");
+        assert_eq!(shape_name(963), "other");
     }
 
     #[test]
