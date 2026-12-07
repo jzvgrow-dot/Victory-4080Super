@@ -79,6 +79,8 @@ const ENGINE_CUSTOM: u32 = 0;
 const INVALID_FLOAT: f32 = f32::MAX;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+/// The loaded `sl.interposer.dll` (an `HMODULE`), kept by `load_api`.
+static INTERPOSER: OnceLock<usize> = OnceLock::new();
 
 /// A Streamline struct GUID: `{u32, u16, u16, [u8; 8]}`.
 #[repr(C)]
@@ -611,6 +613,7 @@ fn load_api() -> Result<Api, String> {
         }
     };
     let module = load("sl.interposer.dll")?;
+    let _ = INTERPOSER.set(module as usize);
     let find = |name: &std::ffi::CStr| {
         // SAFETY: a loaded module and a NUL-terminated export.
         unsafe { GetProcAddress(module, name.as_ptr().cast()) }
@@ -697,6 +700,39 @@ pub(crate) fn dir() -> Option<PathBuf> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     })
+}
+
+/// `CreateDXGIFactory2` as `sl.interposer.dll` exports it.
+#[cfg(feature = "fg-dlssg")]
+type CreateFactory2 = unsafe extern "system" fn(u32, *const windows::core::GUID, *mut *mut c_void) -> HRESULT;
+
+/// A DXGI factory made by the interposer, not by the system: the swap
+/// chains it makes are Streamline's, so its Present is the one DLSS-G
+/// generates frames in. A swap chain made by the system's factory (as the
+/// presenter makes its plain one) is never seen by Streamline: with the
+/// interposer loaded by hand rather than linked, only what is made through
+/// its own `CreateDXGIFactory*` exports is managed (Streamline programming
+/// guide, the sample that loads `sl.interposer.dll`). The device is told
+/// with `slSetD3DDevice` ([`ensure_init`]).
+#[cfg(feature = "fg-dlssg")]
+pub(crate) fn proxy_factory() -> Result<windows::Win32::Graphics::Dxgi::IDXGIFactory2, String> {
+    use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
+    api().ok_or("Streamline loader unavailable")?;
+    let module = *INTERPOSER.get().ok_or("sl.interposer.dll is not loaded")?;
+    // SAFETY: the interposer stays loaded for the run; a NUL-terminated
+    // export name.
+    let create = unsafe { GetProcAddress(module as _, c"CreateDXGIFactory2".as_ptr().cast()) }
+        .ok_or("sl.interposer.dll is missing CreateDXGIFactory2")?;
+    // SAFETY: the export has the system function's signature.
+    let create = unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateFactory2>(create) };
+    let mut out = null_mut();
+    // SAFETY: a plain factory creation; `out` receives an owned reference.
+    let result = unsafe { create(0, &IDXGIFactory2::IID, &mut out) };
+    if result.is_err() || out.is_null() {
+        return Err(format!("the interposer's CreateDXGIFactory2 failed: {result:?}"));
+    }
+    // SAFETY: an owned IDXGIFactory2 the call returned.
+    Ok(unsafe { IDXGIFactory2::from_raw(out) })
 }
 
 /// Configure the Streamline folder before the first use.
@@ -852,9 +888,13 @@ pub(crate) fn set_framegen(times: u32) {
 /// the provider is armed and presenting (it was asked for at the
 /// start, so its swap chain and state are there to change).
 pub(crate) fn framegen_live() -> bool {
+    // DLSS-G: never at once. Its swap chain must be torn down and made
+    // again whenever generation is switched on or off (DLSS-G programming
+    // guide), which the presenter does not do in a run; the menu's change
+    // is saved and applies at the next start.
     #[cfg(feature = "fg-dlssg")]
     {
-        fg_active()
+        false
     }
     #[cfg(all(feature = "fg-ffx", not(feature = "fg-dlssg")))]
     {
@@ -1739,6 +1779,16 @@ mod tests {
             80
         );
         assert_eq!(std::mem::size_of::<DlssGState>(), 88);
+    }
+
+    #[test]
+    #[cfg(feature = "fg-dlssg")]
+    fn the_dlss_g_toggle_applies_at_the_next_start() {
+        // Switching DLSS-G on or off needs its swap chain made again;
+        // the menu saves the change instead of applying it in the run,
+        // and the interface stays in the frame DLSS-G presents.
+        assert!(!framegen_live());
+        assert!(!crate::framegen::separate_ui());
     }
 
     #[test]

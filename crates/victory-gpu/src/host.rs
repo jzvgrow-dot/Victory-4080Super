@@ -12111,7 +12111,8 @@ impl Host {
             let read_now = false;
             #[cfg(not(feature = "diagnostics"))]
             let capture_scene = false;
-            let game_ui = if p.framegen && planes.is_some() && (!read_now || capture_scene) {
+            let separate_ui = p.framegen && crate::framegen::separate_ui();
+            let game_ui = if separate_ui && planes.is_some() && (!read_now || capture_scene) {
                 if p.game_ui.as_ref().is_none_or(|ui| ui.size != (width, height)) {
                     p.game_ui = crate::compose::UiFrames::new(self, (width, height));
                 }
@@ -12273,7 +12274,7 @@ impl Host {
             let panel_copy = {
                 let target = match game_ui.as_ref() {
                     Some(ui) => panel::Target::GameUi(ui),
-                    None if p.framegen && planes.is_none() => panel::Target::SeparateUi,
+                    None if separate_ui && planes.is_none() => panel::Target::SeparateUi,
                     None => panel::Target::BackBuffer,
                 };
                 p.panel.draw(self, copy, &back, (width, height), format, target)
@@ -12339,7 +12340,9 @@ impl Host {
                     drop(presenter);
                     return self.present_planes(texture, state_u32, overlay, frame, token);
                 }
-                let generation = registered && (planes.is_none() || game_ui.is_some());
+                // (Streamline: both planes are in the frame, as without
+                // frame generation.)
+                let generation = registered && (planes.is_none() || game_ui.is_some() || !separate_ui);
                 let status = crate::framegen::present(&p.swap_chain, frame, token, generation);
                 if game_ui.is_some() {
                     p.ui_slot ^= 1;

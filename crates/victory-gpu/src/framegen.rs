@@ -510,6 +510,7 @@ pub(crate) fn swap_chain(
         // The FFX body below reads these; it is unreachable in this
         // build, so name them here to keep the signature honest.
         let _ = (device, frame);
+        let _ = factory;
         match crate::streamline::start_fg() {
             Ok(setup) => tracing::info!("frame generation: {setup}"),
             Err(reason) => {
@@ -517,11 +518,28 @@ pub(crate) fn swap_chain(
                 return None;
             }
         }
-        // SAFETY: the factory, queue and description are the
-        // presenter's own, as in the host's fallback path.
-        return unsafe { factory.CreateSwapChainForHwnd(queue, hwnd, desc, None, None) }
-            .ok()
-            .and_then(|chain| chain.cast::<IDXGISwapChain3>().ok());
+        // The swap chain DLSS-G presents through: made by the interposer's
+        // factory, never the system's (a system swap chain Streamline does
+        // not see, and nothing would be generated). Without it, frame
+        // generation is off and the host makes its plain chain.
+        let made = crate::streamline::proxy_factory().and_then(|proxy| {
+            // SAFETY: the interposer's factory, the presenter's queue and
+            // description, as in the host's plain path.
+            unsafe { proxy.CreateSwapChainForHwnd(queue, hwnd, desc, None, None) }
+                .and_then(|chain| chain.cast::<IDXGISwapChain3>())
+                .map_err(|e| format!("the Streamline swap chain was not made: {e}"))
+        });
+        return match made {
+            Ok(chain) => {
+                tracing::info!("frame generation: presenting through Streamline's swap chain (DLSS-G)");
+                Some(chain)
+            }
+            Err(reason) => {
+                tracing::warn!(%reason, "frame generation: Streamline FG unavailable");
+                crate::streamline::shutdown_fg();
+                None
+            }
+        };
     }
     let api = api()?;
     let format = surface_format(desc.Format.0)?;
@@ -980,6 +998,15 @@ fn register_ui(api: &Api, state: &mut State, ui: Option<&ID3D12Resource>) -> boo
     }
     state.ui = ui.cloned();
     true
+}
+
+/// Whether the provider composes the interface (the panel, and the title's
+/// interface plane) over real and generated frames itself, from an image
+/// of its own ([`set_ui`]): AMD's does. Streamline's has no such image
+/// registered here, so with it the interface is drawn into the frame, as
+/// without frame generation: else it would go to an image nothing shows.
+pub(crate) fn separate_ui() -> bool {
+    !cfg!(feature = "fg-dlssg")
 }
 
 #[cfg_attr(feature = "fg-dlssg", allow(unreachable_code))]
