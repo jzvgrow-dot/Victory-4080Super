@@ -638,7 +638,13 @@ fn wait_with_budget(p: &Pending, frame: u64, class: usize, budget: Duration, in_
     // one that failed (`Some(None)`), never sets this.
     if !screen && p.made.get().is_none() {
         p.waited_out.store(true, Ordering::Relaxed);
-        if dropped_once_lasting() && !p.dropped_once.swap(true, Ordering::Relaxed) {
+        if in_full {
+            // The full wait a dropped-once pipeline was owed has been
+            // spent: the drop is consumed, and later frames fall back
+            // to the wait-once shortcut above instead of waiting in
+            // full at every ask.
+            p.dropped_once.store(false, Ordering::Relaxed);
+        } else if dropped_once_lasting() && !p.dropped_once.swap(true, Ordering::Relaxed) {
             DROPPED_ONCE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -882,10 +888,18 @@ mod tests {
         // pipeline still unmade.
         wait_with_budget(&p, 1000, 1, Duration::from_millis(10), false);
         assert!(p.waited_out.load(Ordering::Relaxed));
-        // The next frame's wait returns at once, spending nothing.
+        // A pipeline dropped once is owed one full wait at its next ask
+        // (VICTORY_DROPPED_ONCE_LASTING); drive that ask with a short
+        // budget in full, as wait() does with the frame's own budget.
+        // The full wait consumes the drop.
+        assert!(p.dropped_once.load(Ordering::Relaxed));
+        wait_with_budget(&p, 1001, 1, Duration::from_millis(10), true);
+        assert!(!p.dropped_once.load(Ordering::Relaxed));
+        // After that, later frames' waits return at once, spending
+        // nothing.
         let started = Instant::now();
-        wait(&p, 1001);
-        assert!(started.elapsed() < Duration::from_millis(50), "second wait took {:?}", started.elapsed());
+        wait(&p, 1002);
+        assert!(started.elapsed() < Duration::from_millis(50), "later wait took {:?}", started.elapsed());
     }
 
     #[test]
