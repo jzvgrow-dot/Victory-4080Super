@@ -905,6 +905,14 @@ impl Memory {
         }
     }
 
+    /// Brief 78 Step 0 census probe, second site (Dec 6 re-pin):
+    /// [`ready`]'s constants loop also offers every address a builder
+    /// dispatch names in its root constants — as a two-dword pair or in
+    /// 256-byte units — at dispatch-record time, independent of the
+    /// upload-block scan above and of the in-buffer branch. Both sites
+    /// share this function's once-per-address set, so an address is
+    /// probed at most once across both.
+    ///
     /// Brief 78 Step 0 census probe (log-only, behind
     /// `VICTORY_HW_RT_TLAS`): a named structure may be a top-level
     /// instance array. Both recorded census shapes fit in one page
@@ -1193,12 +1201,20 @@ pub(crate) fn ready(
             let at = u64::from(c) | u64::from(high) << 32;
             if named(1, at) {
                 m.ready(at, 1);
+                if builds {
+                    Memory::probe_tlas(at);
+                    let page = at / PAGE * PAGE;
+                    if page != at {
+                        Memory::probe_tlas(page);
+                    }
+                }
             }
         }
         if builds && (0x0100_0000..0x2000_0000).contains(&c) {
             let at = u64::from(c) << 8;
             if named(1, at) {
                 m.ready(at, 1);
+                Memory::probe_tlas(at);
             }
         }
     }
