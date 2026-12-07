@@ -362,6 +362,19 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     rests: 0,
 });
 
+#[cfg(all(test, windows))]
+mod census_validity_tests {
+    use super::census_invalid;
+
+    #[test]
+    fn a_census_with_the_builder_off_is_no_census() {
+        assert_eq!(census_invalid(true, true, false), None, "no census on");
+        assert!(census_invalid(false, true, true).is_some_and(|why| why.contains("VICTORY_BVH_BUILDER")));
+        assert!(census_invalid(true, false, true).is_some_and(|why| why.contains("host pipeline")));
+        assert_eq!(census_invalid(true, true, true), None, "a resting builder is a run of the builder");
+    }
+}
+
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
@@ -410,12 +423,54 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// Whether the structure builder may run at all (`VICTORY_BVH_BUILDER=1`).
+#[cfg(windows)]
+fn builder_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// Why a census run that drops a builder stage is not a census: the TLAS
+/// census (`VICTORY_HW_RT_TLAS`, Brief 78 Step 0) needs the builder to run,
+/// and the Dec 6 census run had it off for its whole length because its
+/// launch bypassed `play.ps1` and its settings. `None`: no census is on, or
+/// the drop is the builder resting after a stage it could not bind.
+#[cfg(windows)]
+fn census_invalid(allowed: bool, all_made: bool, census: bool) -> Option<&'static str> {
+    match (census, allowed, all_made) {
+        (false, ..) => None,
+        (true, false, _) => Some("VICTORY_BVH_BUILDER is not 1: launch through scripts/play.ps1 or set it"),
+        (true, true, false) => Some("not every builder program has a host pipeline"),
+        (true, true, true) => None,
+    }
+}
+
+/// A builder stage was dropped because the builder does not run: counted;
+/// with the TLAS census on, the run is said to be no census, loudly, once,
+/// with the reason (the validity gate is zero of these lines).
+#[cfg(windows)]
+pub(crate) fn builder_dropped() {
+    static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !crate::hwrt::tlas_enabled() {
+        return;
+    }
+    let all_made = {
+        let b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+        b.off != b.pipelines.len() || b.pipelines.is_empty()
+    };
+    if let Some(why) = census_invalid(builder_allowed(), all_made, true)
+        && n.is_power_of_two()
+    {
+        tracing::error!(drops = n, why, "TLAS census INVALID: a ray-tracing structure builder stage was dropped because the builder is off");
+    }
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_allowed() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());

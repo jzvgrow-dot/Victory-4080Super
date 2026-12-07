@@ -3493,6 +3493,7 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::builder_dropped();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why_of(self.pipeline as This, "a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4831,6 +4832,7 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            crate::pipeline::builder_dropped();
             return false;
         }
         const DRAW: u32 = 0;

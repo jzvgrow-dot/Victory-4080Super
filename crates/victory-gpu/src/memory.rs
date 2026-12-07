@@ -81,6 +81,9 @@ use crate::shadow::Shadow;
 const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
+/// Distinct addresses the TLAS census probe looks at, at most, in a run
+/// ([`Memory::probe_tlas`]).
+const PROBED_MOST: usize = 1 << 16;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
 /// What is compared at a time.
@@ -897,22 +900,30 @@ impl Memory {
             if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
                 let page = word / PAGE;
                 self.bring(page, page + 1);
-                Self::probe_tlas(word);
-                if word != page * PAGE {
-                    Self::probe_tlas(page * PAGE);
-                }
+                Self::probe_named(word);
             }
         }
     }
 
-    /// Brief 78 Step 0 census probe, second site (Dec 6 re-pin):
-    /// [`ready`]'s constants loop also offers every address a builder
-    /// dispatch names in its root constants — as a two-dword pair or in
-    /// 256-byte units — at dispatch-record time, independent of the
-    /// upload-block scan above and of the in-buffer branch. Both sites
-    /// share this function's once-per-address set, so an address is
+    /// Offers the structure a list names at `at` to the census probe: at
+    /// `at`, and at its page if `at` is not the page's start. Both the
+    /// structures named in upload memory ([`Memory::named_in_upload`]) and
+    /// those named in root constants ([`ready`]'s constants path: a builder
+    /// dispatch is handed its instance array there — the second site the
+    /// Dec 6 re-pin added, at dispatch-record time, independent of the
+    /// upload-block scan and of the in-buffer branch) come here. Both
+    /// sites share the probe's once-per-address set, so an address is
     /// probed at most once across both.
-    ///
+    fn probe_named(at: u64) {
+        if !crate::hwrt::tlas_enabled() {
+            return;
+        }
+        Self::probe_tlas(at);
+        if !at.is_multiple_of(PAGE) {
+            Self::probe_tlas(at / PAGE * PAGE);
+        }
+    }
+
     /// Brief 78 Step 0 census probe (log-only, behind
     /// `VICTORY_HW_RT_TLAS`): a named structure may be a top-level
     /// instance array. Both recorded census shapes fit in one page
@@ -935,6 +946,15 @@ impl Memory {
         let Ok(mut probed) = probed.lock() else {
             return;
         };
+        // Bound: at most `PROBED_MOST` addresses a run (8 bytes and a
+        // slot each); past it, new addresses are not probed, said once.
+        if probed.len() >= PROBED_MOST && !probed.contains(&at) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(most = PROBED_MOST, "TLAS census probe: address bound reached; addresses named from now on are not probed");
+            });
+            return;
+        }
         if !probed.insert(at) {
             return;
         }
@@ -1201,20 +1221,14 @@ pub(crate) fn ready(
             let at = u64::from(c) | u64::from(high) << 32;
             if named(1, at) {
                 m.ready(at, 1);
-                if builds {
-                    Memory::probe_tlas(at);
-                    let page = at / PAGE * PAGE;
-                    if page != at {
-                        Memory::probe_tlas(page);
-                    }
-                }
+                Memory::probe_named(at);
             }
         }
         if builds && (0x0100_0000..0x2000_0000).contains(&c) {
             let at = u64::from(c) << 8;
             if named(1, at) {
                 m.ready(at, 1);
-                Memory::probe_tlas(at);
+                Memory::probe_named(at);
             }
         }
     }
