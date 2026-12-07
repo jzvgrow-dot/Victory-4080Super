@@ -1410,6 +1410,15 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     crate::guard82::at_ask_site(start, end, guarded);
     let _note_cpu = NoteCpu::start();
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::AskCalls, 1);
+    // (Brief 120) Which way an answer came, and its size.
+    #[cfg(feature = "diagnostics")]
+    let answered = |from_journal: bool, notes: usize| {
+        use crate::copystat::{C, add};
+        add(if from_journal { C::AskFromJournal } else { C::AskAsked }, 1);
+        add(C::AskAnswerNotes, notes as u64);
+    };
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
@@ -1427,7 +1436,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let ask_began = std::time::Instant::now();
     if let Some(known) = ahead(&journal()) {
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::AskNotesUs, ask_began.elapsed().as_micros() as u64);
+        {
+            crate::copystat::add(crate::copystat::C::AskNotesUs, ask_began.elapsed().as_micros() as u64);
+            answered(true, known.1.len());
+        }
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
@@ -1439,7 +1451,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         }
         let answer = fresh();
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::AskNotesUs, ask_began.elapsed().as_micros() as u64);
+        {
+            crate::copystat::add(crate::copystat::C::AskNotesUs, ask_began.elapsed().as_micros() as u64);
+            answered(true, answer.1.len());
+        }
         return Some(answer);
     }
     // Keep the direct-query shortcut under renderer port #6. The default view
@@ -1464,7 +1479,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let notes_began = std::time::Instant::now();
     if let Some(known) = ahead(&journal()) {
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::AskNotesUs, notes_began.elapsed().as_micros() as u64);
+        {
+            crate::copystat::add(crate::copystat::C::AskNotesUs, notes_began.elapsed().as_micros() as u64);
+            answered(true, known.1.len());
+        }
         return Some(known);
     }
     let mut guards_asked = false;
@@ -1526,7 +1544,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         let fresh_began = std::time::Instant::now();
         let answer = fresh();
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::AskNotesUs, fresh_began.elapsed().as_micros() as u64);
+        {
+            crate::copystat::add(crate::copystat::C::AskNotesUs, fresh_began.elapsed().as_micros() as u64);
+            answered(false, answer.1.len());
+        }
         return Some(answer);
     }
     #[cfg(feature = "diagnostics")]
@@ -1551,7 +1572,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         (now, j.notes.range(first, last))
     };
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::AskNotesUs, answer_began.elapsed().as_micros() as u64);
+    {
+        crate::copystat::add(crate::copystat::C::AskNotesUs, answer_began.elapsed().as_micros() as u64);
+        crate::copystat::add(crate::copystat::C::AskNoted, 1);
+        answered(false, answer.1.len());
+    }
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
     // between.)

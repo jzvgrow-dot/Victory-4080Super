@@ -155,8 +155,39 @@ pub(crate) enum C {
     AskHoldUs,
     AskNotesUs,
     AskKernelUs,
+    /// Brief 120 (Brief 82's question): `watch::writes` calls; of them those
+    /// answered from the journal alone (asked ahead, or known by their
+    /// bits) and those that asked the kernel or the guards, and of those
+    /// the ones that noted pages; and the notes the answers carried, in
+    /// all (each answer is a list of every page written in its range since
+    /// tracking began).
+    AskCalls,
+    AskFromJournal,
+    AskAsked,
+    AskNoted,
+    AskAnswerNotes,
 }
-const COUNTERS: usize = 84;
+const COUNTERS: usize = C::AskAnswerNotes as usize + 1;
+/// The askings' line beside the asking split (Brief 120, for Brief 82's
+/// question: is the journal/notes time the journal switch's, or the
+/// askings' number and the size of their answers?), from the counters per
+/// frame `c`; `switch`: `VICTORY_PORT_JOURNAL` as this frame line saw it
+/// (an A/B run alternates it).
+fn ask_calls_line(c: &[f64], switch: bool) -> String {
+    let calls = c[C::AskCalls as usize];
+    let per = |x: f64| if calls > 0.0 { x / calls } else { 0.0 };
+    format!(
+        "askings per frame (Brief 120): {calls:.0} calls with VICTORY_PORT_JOURNAL {}; {:.0} answered from the journal alone, \
+         {:.0} asked of the kernel or the guards ({:.0} noted pages); {:.1} notes an answer; journal/notes {:.2} us a call",
+        if switch { "on" } else { "off" },
+        c[C::AskFromJournal as usize],
+        c[C::AskAsked as usize],
+        c[C::AskNoted as usize],
+        per(c[C::AskAnswerNotes as usize]),
+        per(c[C::AskNotesUs as usize]),
+    )
+}
+
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -518,6 +549,26 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
 #[global_allocator]
 static HEAP: Counting = Counting;
+
+#[cfg(test)]
+mod ask_calls_tests {
+    use super::*;
+
+    #[test]
+    fn the_askings_line_is_per_call() {
+        let mut c = vec![0.0; COUNTERS];
+        c[C::AskCalls as usize] = 6000.0;
+        c[C::AskFromJournal as usize] = 1000.0;
+        c[C::AskAsked as usize] = 5000.0;
+        c[C::AskNoted as usize] = 900.0;
+        c[C::AskAnswerNotes as usize] = 120_000.0;
+        c[C::AskNotesUs as usize] = 34_130.0;
+        let line = ask_calls_line(&c, true);
+        assert!(line.contains("6000 calls with VICTORY_PORT_JOURNAL on"), "{line}");
+        assert!(line.contains("20.0 notes an answer") && line.contains("5.69 us a call"), "{line}");
+        assert!(ask_calls_line(&vec![0.0; COUNTERS], false).contains("0 calls with VICTORY_PORT_JOURNAL off"));
+    }
+}
 
 #[cfg(test)]
 mod command_tests {
@@ -1402,6 +1453,7 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::AskNotesUs as usize]),
         ms(c[C::AskKernelUs as usize]),
     );
+    tracing::info!("{}", ask_calls_line(&c, crate::watch::port_journal()));
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
