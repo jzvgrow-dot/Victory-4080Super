@@ -7503,6 +7503,10 @@ impl Host {
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        // DLSS-G's Reflex markers: the frame's first submission ends its
+        // simulation and begins its render submission.
+        #[cfg(feature = "fg-dlssg")]
+        crate::streamline::render_submitting();
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();

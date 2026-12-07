@@ -380,7 +380,17 @@ const DLSSG_MODE_ON: u32 = 1;
 /// turns frame generation off in a run that started with it.
 #[cfg(feature = "fg-dlssg")]
 const DLSSG_MODE_OFF: u32 = 0;
-/// `sl::PCLMarker::ePresentStart` = 4, `ePresentEnd` = 5 (sl_pcl.h).
+/// `sl::PCLMarker` (sl_pcl.h): eSimulationStart = 0, eSimulationEnd = 1,
+/// eRenderSubmitStart = 2, eRenderSubmitEnd = 3, ePresentStart = 4,
+/// ePresentEnd = 5.
+#[cfg(feature = "fg-dlssg")]
+const PCL_SIMULATION_START: u32 = 0;
+#[cfg(feature = "fg-dlssg")]
+const PCL_SIMULATION_END: u32 = 1;
+#[cfg(feature = "fg-dlssg")]
+const PCL_RENDER_SUBMIT_START: u32 = 2;
+#[cfg(feature = "fg-dlssg")]
+const PCL_RENDER_SUBMIT_END: u32 = 3;
 #[cfg(feature = "fg-dlssg")]
 const PCL_PRESENT_START: u32 = 4;
 #[cfg(feature = "fg-dlssg")]
@@ -505,6 +515,113 @@ struct FgApi {
     reflex_set_options: SlReflexSetOptions,
     reflex_sleep: SlReflexSleep,
     pcl_set_marker: SlPclSetMarker,
+}
+
+/// The frame DLSS-G and Reflex are told of now: its Streamline token
+/// (`slGetNewFrameToken` with our own index), its index, and whether its
+/// render submission was marked begun. The constants, the tags and every
+/// marker of a frame carry this one token. Made at the end of the previous
+/// present ([`next_frame`]), or by the first that needs it.
+#[cfg(feature = "fg-dlssg")]
+struct FrameMark {
+    token: usize,
+    index: u32,
+}
+
+#[cfg(feature = "fg-dlssg")]
+static FRAME: std::sync::Mutex<Option<FrameMark>> = std::sync::Mutex::new(None);
+/// Whether this frame's render submission was marked begun (the lane's
+/// look, without the lock).
+#[cfg(feature = "fg-dlssg")]
+static SUBMITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The presented frame rate frame generation aims at
+/// (`VICTORY_FG_TARGET`, frames shown a second; 0: no cap). Default 120:
+/// DLSS-G 2x on a rendered 60.
+#[cfg(feature = "fg-dlssg")]
+fn fg_target() -> u32 {
+    static TARGET: OnceLock<u32> = OnceLock::new();
+    *TARGET.get_or_init(|| {
+        std::env::var("VICTORY_FG_TARGET").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(120)
+    })
+}
+
+/// Reflex's frame limit, in microseconds a rendered frame, for a
+/// presented target `target` with `shown` frames shown for each one
+/// rendered: 120 shown at 2x is a rendered frame every 16,666 us. 0: none.
+/// The limit holds the rendered rate there, so the shown rate is steady
+/// at the target once the rendered rate can reach it; below that it does
+/// nothing.
+#[cfg(any(test, feature = "fg-dlssg"))]
+fn frame_limit_us(target: u32, shown: u32) -> u32 {
+    if target == 0 || shown == 0 {
+        return 0;
+    }
+    (1_000_000u64 * u64::from(shown) / u64::from(target)).min(u64::from(u32::MAX)) as u32
+}
+
+/// The token of the frame now ([`FrameMark`]), made if there is none
+/// yet. `None` without frame generation.
+#[cfg(feature = "fg-dlssg")]
+fn frame_token() -> Option<*mut c_void> {
+    if !fg_active() {
+        return None;
+    }
+    let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mark) = frame.as_ref() {
+        return Some(mark.token as *mut c_void);
+    }
+    let (token, index) = new_token(1)?;
+    *frame = Some(FrameMark { token: token as usize, index });
+    Some(token)
+}
+
+/// A token for frame `index`.
+#[cfg(feature = "fg-dlssg")]
+fn new_token(index: u32) -> Option<(*mut c_void, u32)> {
+    let api = api()?;
+    let mut token = null_mut();
+    // SAFETY: the token is written by the call; the index is ours.
+    let result = unsafe { (api.get_new_frame_token)(&mut token, &index) };
+    (result == RESULT_OK && !token.is_null()).then_some((token, index))
+}
+
+/// The present of a frame is done: the next frame begins. Reflex paces
+/// here (and holds the frame limit, [`frame_limit_us`]), at the start of
+/// the frame before the title's next one is let go, and the simulation's
+/// start is marked with the new frame's token.
+#[cfg(feature = "fg-dlssg")]
+fn next_frame(fg_api: &FgApi) {
+    let index = FRAME.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(1, |m| m.index.wrapping_add(1).max(1));
+    let Some((token, index)) = new_token(index) else {
+        return;
+    };
+    // SAFETY: a token of the loaded interposer, for this frame.
+    unsafe {
+        let _ = (fg_api.reflex_sleep)(token);
+        let _ = (fg_api.pcl_set_marker)(PCL_SIMULATION_START, token);
+    }
+    *FRAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(FrameMark { token: token as usize, index });
+    SUBMITTING.store(false, Ordering::Release);
+}
+
+/// The host submits title work: the first time in a frame, the
+/// simulation's end and the render submission's start are marked
+/// (`Host::submit`). A load and nothing else without frame generation,
+/// or once marked.
+#[cfg(feature = "fg-dlssg")]
+pub(crate) fn render_submitting() {
+    if SUBMITTING.load(Ordering::Acquire) || SUBMITTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (Some(fg_api), Some(token)) = (fg_api(), frame_token()) else {
+        return;
+    };
+    // SAFETY: the frame's token.
+    unsafe {
+        let _ = (fg_api.pcl_set_marker)(PCL_SIMULATION_END, token);
+        let _ = (fg_api.pcl_set_marker)(PCL_RENDER_SUBMIT_START, token);
+    }
 }
 
 /// Clamp the frames to generate to the device cap: 2x means at most one
@@ -1158,10 +1275,13 @@ pub(crate) fn start_fg() -> Result<String, String> {
         }
     }
     let fg = fg_api().ok_or("Streamline frame-generation entry points unavailable")?;
+    // The frame limit for the presented target: the rendered rate is held
+    // at target / 2 (2x is all that is generated here, `clamp_frames`).
+    let limit = frame_limit_us(fg_target(), 2);
     let options = ReflexOptions {
         base: Base::new(REFLEX_OPTIONS_GUID, 1),
         mode: REFLEX_MODE_LOW_LATENCY,
-        frame_limit_us: 0,
+        frame_limit_us: limit,
         use_markers_to_optimize: false,
         virtual_key: 0,
         id_thread: 0,
@@ -1177,7 +1297,14 @@ pub(crate) fn start_fg() -> Result<String, String> {
         reflex_failure_logged: false,
         tag_failure_logged: false,
     });
-    Ok("Streamline DLSS-G 2x (Reflex low-latency)".into())
+    Ok(match limit {
+        0 => "Streamline DLSS-G 2x (Reflex low-latency, no frame limit)".into(),
+        limit => format!(
+            "Streamline DLSS-G 2x (Reflex low-latency; rendered frames held at {limit} us, {:.1} a second, for {} shown)",
+            1e6 / f64::from(limit),
+            fg_target()
+        ),
+    })
 }
 
 /// Stop Streamline frame generation: drop the FG state. `slShutdown`
@@ -1358,8 +1485,8 @@ pub(crate) fn present_fg(
     if mode == DLSSG_MODE_OFF {
         return plain();
     }
-    // SAFETY: the token is the dispatch's, alive for this frame.
-    let _ = unsafe { (fg_api.reflex_sleep)(last.token) };
+    // (Reflex paces at the start of each frame, [`next_frame`], not here
+    // before the present, where a wait would only add latency.)
     // SAFETY: the tags describe the dispatch's own resources, alive
     // for the present; the token and viewport match the constants.
     let result = unsafe {
@@ -1374,8 +1501,21 @@ pub(crate) fn present_fg(
     if result != RESULT_OK {
         return plain();
     }
+    // The frame's submission, then its present, all with its token (a
+    // frame whose submissions the lane never marked is marked here first,
+    // so the sequence stays whole).
+    if !SUBMITTING.swap(true, Ordering::AcqRel) {
+        // SAFETY: the token is the dispatch's, alive for this frame.
+        unsafe {
+            let _ = (fg_api.pcl_set_marker)(PCL_SIMULATION_END, last.token);
+            let _ = (fg_api.pcl_set_marker)(PCL_RENDER_SUBMIT_START, last.token);
+        }
+    }
     // SAFETY: the token is the dispatch's, alive for this frame.
-    let _ = unsafe { (fg_api.pcl_set_marker)(PCL_PRESENT_START, last.token) };
+    unsafe {
+        let _ = (fg_api.pcl_set_marker)(PCL_RENDER_SUBMIT_END, last.token);
+        let _ = (fg_api.pcl_set_marker)(PCL_PRESENT_START, last.token);
+    }
     let status = plain();
     // SAFETY: the token is the dispatch's, alive for this frame.
     let _ = unsafe { (fg_api.pcl_set_marker)(PCL_PRESENT_END, last.token) };
@@ -1406,6 +1546,7 @@ pub(crate) fn present_fg(
             tracing::warn!("Streamline FG: DLSS-G reports Reflex not detected at runtime");
         }
     }
+    next_frame(fg_api);
     status
 }
 
@@ -1539,14 +1680,26 @@ pub fn evaluate_sr(inputs: &SrInputs) -> Result<(), String> {
         }
         state.options_set_for = Some((inputs.upscale_size, mode));
     }
-    // A fresh frame token for this dispatch; the same token is used by
-    // the constants, the tags and the evaluation below.
-    let mut token: *mut c_void = null_mut();
-    // SAFETY: the token is written by the call.
-    let result = unsafe { (api.get_new_frame_token)(&mut token, null()) };
-    if result != RESULT_OK {
-        return Err(format!("slGetNewFrameToken failed: {result}"));
-    }
+    // The frame's token; the same token is used by the constants, the
+    // tags and the evaluation below. With frame generation, the frame's
+    // own (its Reflex markers carry it too, [`frame_token`]); else a
+    // fresh one for this dispatch.
+    #[cfg(feature = "fg-dlssg")]
+    let framed = frame_token();
+    #[cfg(not(feature = "fg-dlssg"))]
+    let framed: Option<*mut c_void> = None;
+    let token = match framed {
+        Some(token) => token,
+        None => {
+            let mut token: *mut c_void = null_mut();
+            // SAFETY: the token is written by the call.
+            let result = unsafe { (api.get_new_frame_token)(&mut token, null()) };
+            if result != RESULT_OK {
+                return Err(format!("slGetNewFrameToken failed: {result}"));
+            }
+            token
+        }
+    };
     // Constants from the dispatch. The matrices are identity — see the
     // module doc. The vectors come from the dispatch's 4-float camera
     // (position in the first three); the rest is unknown and marked so.
@@ -1779,6 +1932,15 @@ mod tests {
             80
         );
         assert_eq!(std::mem::size_of::<DlssGState>(), 88);
+    }
+
+    #[test]
+    fn a_generated_120_holds_rendered_frames_at_60() {
+        assert_eq!(frame_limit_us(120, 2), 16_666);
+        assert_eq!(frame_limit_us(144, 2), 13_888);
+        assert_eq!(frame_limit_us(0, 2), 0, "no cap");
+        assert_eq!(frame_limit_us(120, 0), 0);
+        assert_eq!(frame_limit_us(1, 2), 2_000_000);
     }
 
     #[test]
