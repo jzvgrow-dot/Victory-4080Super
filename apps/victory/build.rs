@@ -10,6 +10,10 @@ fn main() {
         "VICTORY_AGILITY_SDK=1 requires the x86_64 Windows MSVC target"
     );
     println!("cargo:rustc-cfg=agility_sdk");
+    println!("cargo:rustc-check-cfg=cfg(agility_embedded)");
+    if std::path::Path::new("agility/D3D12Core.dll").is_file() {
+        println!("cargo:rustc-cfg=agility_embedded");
+    }
     println!("cargo:rustc-link-arg-bin=victory=/EXPORT:D3D12SDKVersion,DATA");
     println!("cargo:rustc-link-arg-bin=victory=/EXPORT:D3D12SDKPath,DATA");
 }

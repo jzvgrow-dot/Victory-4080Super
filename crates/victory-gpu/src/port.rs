@@ -161,6 +161,10 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
         }
     };
     let region = &regions[i];
+    // The heap twin, if its switch is on: the region is the title's
+    // 32-bit graphics heap the twin mirrors (a no-op otherwise, and for
+    // a region already twinned).
+    crate::heap_twin::note_heap(region.start, region.end - region.start);
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);

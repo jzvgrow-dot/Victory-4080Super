@@ -414,10 +414,72 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+thread_local! {
+    /// Why the last build on this thread was refused, for the retry in
+    /// [`HostPipeline::new`]: a root signature refusal, or a pipeline
+    /// refusal with `E_INVALIDARG`.
+    static REFUSAL: std::cell::Cell<Option<crate::submission::ConservativeGiveUp>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn note_refusal(why: crate::submission::ConservativeGiveUp) {
+    REFUSAL.set(Some(why));
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
+    ///
+    /// A compute pipeline the driver refuses with `E_INVALIDARG` is made
+    /// once more from the shaders' conservative translations (the
+    /// wave-size pin dropped), loudly logged either way; the give-up
+    /// paths are enumerated in [`crate::submission::ConservativeGiveUp`].
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        REFUSAL.set(None);
+        if let Some(made) = Self::new_once(shaders, g) {
+            return Some(made);
+        }
+        let refusal = REFUSAL.get()?;
+        if !crate::submission::conservative_retry() {
+            return None;
+        }
+        let [cs] = shaders else { return None };
+        if cs.stage != "compute" {
+            tracing::warn!(?shaders, give_up = ?crate::submission::ConservativeGiveUp::NotApplicable, "a refused pipeline gets no conservative retry: not a compute pipeline");
+            return None;
+        }
+        let Some(conservative) = cs.translated_conservative() else {
+            tracing::warn!(?shaders, give_up = ?crate::submission::ConservativeGiveUp::NoConservativeForm, "a refused compute pipeline gets no conservative retry: the program has no conservative translation");
+            return None;
+        };
+        let pinned = cs.translated()?;
+        if conservative.host.dxil == pinned.host.dxil {
+            tracing::warn!(?shaders, give_up = ?crate::submission::ConservativeGiveUp::IdenticalTranslation, "a refused compute pipeline gets no conservative retry: the conservative translation is identical");
+            return None;
+        }
+        crate::submission::count(crate::submission::counter::CONSERVATIVE_RETRIES);
+        tracing::warn!(?shaders, ?refusal, "the driver refused a compute pipeline; making it once more from the conservative translation");
+        REFUSAL.set(None);
+        let made = super::with_conservative(|| Self::new_once(shaders, g));
+        match made {
+            Some(made) => {
+                tracing::warn!(?shaders, "the conservative retry made the pipeline the driver refused");
+                Some(made)
+            }
+            None => {
+                let why = REFUSAL.get().unwrap_or(crate::submission::ConservativeGiveUp::RefusedAgain);
+                let why = if why == crate::submission::ConservativeGiveUp::BindsOtherwise {
+                    why
+                } else {
+                    crate::submission::ConservativeGiveUp::RefusedAgain
+                };
+                tracing::warn!(?shaders, give_up = ?why, "the conservative retry did not make the pipeline either; its dispatches are dropped");
+                None
+            }
+        }
+    }
+
+    fn new_once(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -593,6 +655,7 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
+                note_refusal(crate::submission::ConservativeGiveUp::BindsOtherwise);
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
                 return None;
             }
@@ -622,9 +685,22 @@ impl HostPipeline {
                 // SAFETY: as above.
                 || unsafe { host.device.CreateComputePipelineState(&desc) },
             );
+            // A test run can ask for a refusal of a named program, once
+            // (`VICTORY_REFUSE_PIPELINES`): it is then treated exactly as
+            // a driver's `E_INVALIDARG`.
+            let made = match made {
+                Ok(pso) if crate::submission::fake_refusal(&shaders[0].hash) => {
+                    drop(pso);
+                    Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))
+                }
+                other => other,
+            };
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    if e.code() == windows::Win32::Foundation::E_INVALIDARG {
+                        note_refusal(crate::submission::ConservativeGiveUp::RefusedAgain);
+                    }
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
                     return None;
@@ -1039,7 +1115,7 @@ fn root_signature(
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
-    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+    let make = |flags| D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
             Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
@@ -1047,13 +1123,23 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };
-    serialize_root_signature(device, &desc)
+    let full = input
+        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    // A runtime older than heap direct indexing refuses the full flags
+    // with E_INVALIDARG; retry without them rather than losing every
+    // pipeline (VICTORY_ROOTSIG_FLAG_DROP=0 keeps the hard failure).
+    match serialize_root_signature(device, &make(full)) {
+        Err(e) if crate::tail::on_unless_zero("VICTORY_ROOTSIG_FLAG_DROP") => {
+            tracing::warn!(error = %e, "root signature: retrying without heap direct indexing flags");
+            serialize_root_signature(device, &make(input))
+        }
+        other => other,
+    }
 }
 
 fn serialize_root_signature(

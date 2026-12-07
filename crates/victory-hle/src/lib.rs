@@ -30,6 +30,8 @@ pub use victory_gpu::replay;
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
+pub use victory_gpu::{menu_items_json, streamline::warm_dlss, tail as tail_switches};
+#[cfg(windows)]
 pub use victory_gpu::finish_captures;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]

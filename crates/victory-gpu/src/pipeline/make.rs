@@ -40,6 +40,11 @@ pub(crate) struct Pending {
     /// A wait for this pipeline already timed out with it still unmade:
     /// later frames do not spend their wait budget on it again.
     waited_out: AtomicBool,
+    /// A budgeted wait already dropped a draw of this pipeline once:
+    /// the next ask waits in full instead of dropping it again, so
+    /// one-time work (a lookup table, a decoration bake) cannot be
+    /// lost forever (`VICTORY_DROPPED_ONCE_LASTING=0`: as before).
+    dropped_once: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -55,12 +60,22 @@ pub(crate) struct Pending {
     wait_for_head_map: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// One of the title's culling-chain pipelines: always waited for.
+    cull: bool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
     shaders
         .iter()
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+}
+
+/// Whether the pipeline belongs to the title's culling chain, by the
+/// program names in its shaders' containers.
+fn cull_chain(shaders: &[Arc<Shader>]) -> bool {
+    [b"DepthPyramid".as_slice(), b"BatchCull", b"CS_Visibility", b"CullMaskPass", b"CountReset"]
+        .iter()
+        .any(|n| named(shaders, n))
 }
 
 fn left_out(shaders: &[Arc<Shader>], skip_hashes: &[String]) -> Option<&'static str> {
@@ -91,7 +106,11 @@ fn left_out(shaders: &[Arc<Shader>], skip_hashes: &[String]) -> Option<&'static 
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
-    if super::skipped_in_list(shaders, skip_hashes).is_some() {
+    // The culling chain is never skipped by the skip switch: a dropped
+    // cull leaves indirect draws with another frame's counts.
+    if super::skipped_in_list(shaders, skip_hashes).is_some()
+        && !(crate::submission::cull_first() && cull_chain(shaders))
+    {
         return Some("skipped by VICTORY_SKIP_PIPELINES");
     }
     None
@@ -152,17 +171,20 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders, skip_hashes);
+        let cull = cull_chain(&shaders);
         Pending {
             screen,
             scene_input,
             head_map,
             wait_for_head_map,
             left_out,
+            cull,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             waited_out: AtomicBool::new(false),
+            dropped_once: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -174,6 +196,26 @@ impl Pending {
     }
 
     fn make(&self) {
+        // Single-flight (`VICTORY_KEYED_FLIGHT`): a second caller of the
+        // same key waits for the first build and then takes the library's
+        // answer instead of compiling again; other keys never wait, and
+        // a failed or panicking build still releases the key.
+        if crate::submission::keyed_flight() {
+            match crate::submission::flight_begin(&self.key) {
+                crate::submission::FlightRole::Follower(flight) => {
+                    crate::submission::flight_wait(&flight);
+                }
+                crate::submission::FlightRole::Leader => {
+                    self.make_inner();
+                    crate::submission::flight_end(&self.key, self.made.get().is_some_and(|m| m.is_some()));
+                    return;
+                }
+            }
+        }
+        self.make_inner();
+    }
+
+    fn make_inner(&self) {
         self.make_with(|| {
             let _building = crate::timeline::span("pipeline: build a host pipeline");
             let began = Instant::now();
@@ -314,6 +356,12 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Graphics pipelines dropped on budget exhaustion since the last call.
+#[allow(dead_code)]
+pub(crate) fn take_pso_budget_skips() -> u64 {
+    crate::submission::take_pso_budget_skips()
+}
+
 /// Queue the host pipeline on first use and wait within the frame budget.
 /// The one-shot head map has its own budget below the title's watchdog.
 pub(crate) fn ready(p: &Arc<Pending>, dispatch: bool) -> Option<&HostPipeline> {
@@ -355,6 +403,11 @@ fn ready_with<'a>(
         };
     }
     let host_pipeline = made.and_then(Option::as_ref);
+    if host_pipeline.is_none() && !already_ready && !p.cull {
+        // Counted for the hitch question: a pipeline this frame's budget
+        // did not cover (`take_pso_budget_skips`).
+        crate::submission::note_pso_budget_skip();
+    }
     if let Some((frame, began)) = began {
         tracing::info!(
             frame,
@@ -382,6 +435,37 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
+/// The offline preload catalog's budget: bytes of shader containers
+/// the catalog may prebuild before the title asks, in total
+/// (`VICTORY_PRELOAD_CATALOG_BUDGET_MB`, megabytes; unset: 4096).
+/// Mandatory: an unbounded in-title prebuild of the large compute
+/// pipelines pushed one tree's commit to 48 GB.
+fn preload_budget() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("VICTORY_PRELOAD_CATALOG_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4096)
+            * 1024
+            * 1024
+    })
+}
+
+/// Whether the offline preload catalog runs (`VICTORY_PRELOAD_CATALOG=1`):
+/// pipelines the catalog knows (the library's recorded slow builds,
+/// keyed by the pipeline key — shader hashes and the canonical state
+/// description, so the key is stable across translator rebuilds that
+/// leave a shader alone) are prepared before first use, under
+/// [`preload_budget`]. Off by default.
+fn preload_catalog() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELOAD_CATALOG").is_some_and(|v| v == "1"))
+}
+
+/// Bytes of shader containers the catalog has prebuilt so far.
+static PRELOAD_SPENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
@@ -389,6 +473,24 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
+        return;
+    }
+    // The preload catalog: a pipeline the library recorded as slow to
+    // build, prebuilt before first use while the budget lasts. The
+    // charge is the pipelines' shader containers, the part whose size
+    // tracks the host memory a prebuild commits.
+    if preload_catalog() && !p.shaders.is_empty() && super::library::slow(&p.key) {
+        let bytes: u64 = p.shaders.iter().map(|s| s.container.len() as u64).sum();
+        let spent = PRELOAD_SPENT.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if spent <= preload_budget() {
+            super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+            start(p, EARLY);
+        } else {
+            static SAID: OnceLock<()> = OnceLock::new();
+            let _ = SAID.get_or_init(|| {
+                tracing::info!(budget = preload_budget(), "the preload catalog's budget is spent; the rest build at first use");
+            });
+        }
     }
 }
 
@@ -416,32 +518,85 @@ fn wait_once() -> bool {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
-    if !screen && wait_once() && p.waited_out.load(Ordering::Relaxed) {
+    // A culling-chain pipeline is waited for however long it takes: its
+    // draws carry the counts every indirect draw after them reads.
+    if p.cull && crate::submission::cull_first() {
+        crate::submission::count(crate::submission::counter::CULL_FIRST_WAITS);
+        let _ = wait_for_made(&p.made, Instant::now(), Duration::from_secs(25));
         return;
     }
-    let budget = if screen { screen_budget() } else { wait_budget() };
-    wait_with_budget(p, frame, screen, budget);
+    let screen = p.screen && screens_first();
+    // Dropped once: the next ask waits in full (below), never mind
+    // the wait-once shortcut.
+    let dropped = !screen && dropped_once_lasting() && p.dropped_once.load(Ordering::Relaxed);
+    if !screen && !dropped && wait_once() && p.waited_out.load(Ordering::Relaxed) {
+        return;
+    }
+    // Compute pipelines share their own per-frame budget
+    // (`VICTORY_PIPELINE_COMPUTE_BUDGET_MS`): when it is spent the frame
+    // finishes while the workers keep compiling.
+    if !screen && p.graphics.is_none() {
+        let budget = crate::submission::pipeline_compute_budget();
+        if budget.is_zero() {
+            wait_with_budget(p, frame, 2, wait_budget_for(frame), dropped);
+        } else {
+            wait_with_budget(p, frame, 2, budget, dropped);
+        }
+        return;
+    }
+    let class = if screen { 0 } else { 1 };
+    let budget = if screen { screen_budget() } else { wait_budget_for(frame) };
+    wait_with_budget(p, frame, class, budget, dropped);
 }
 
+/// [`wait_budget`] for a frame: during the warmup frames
+/// (`VICTORY_PIPELINE_WARMUP_FRAMES`) the half-second floor holds even
+/// when a shorter wait was configured.
+fn wait_budget_for(frame: u64) -> Duration {
+    let budget = wait_budget();
+    if frame <= crate::submission::pipeline_warmup_frames() {
+        budget.max(Duration::from_millis(500))
+    } else {
+        budget
+    }
+}
+
+/// Whether a pipeline dropped once by a budgeted wait is waited for
+/// in full at its next ask. On by default;
+/// `VICTORY_DROPPED_ONCE_LASTING=0` drops as before.
+fn dropped_once_lasting() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DROPPED_ONCE_LASTING").is_none_or(|v| v != "0"))
+}
+
+/// The keys of pipelines a budgeted wait has dropped once (the
+/// lasting list): their next ask waits in full.
+static DROPPED_ONCE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
 /// [`wait`] with its budget in hand; the split lets a test drive a short
-/// budget directly.
-fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
+/// budget directly. `class`: 0 passes over the screen, 1 graphics, 2
+/// compute; each class has its own frame budget. A full wait
+/// (`in_full`, a pipeline dropped once) is not charged to the budget.
+fn wait_with_budget(p: &Pending, frame: u64, class: usize, budget: Duration, in_full: bool) {
     if budget.is_zero() {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
+    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    let spent_of = &SPENT[class];
+    let screen = class == 0;
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
-        if shared {
+        // A full wait (a pipeline dropped once) is not charged to
+        // the frame's shared budget: it takes the whole budget.
+        let left = if in_full { budget } else { budget.saturating_sub(spent.1) };
+        if shared && !in_full {
             spent.1 += left;
         }
         left
@@ -483,6 +638,19 @@ fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
     // one that failed (`Some(None)`), never sets this.
     if !screen && p.made.get().is_none() {
         p.waited_out.store(true, Ordering::Relaxed);
+        if in_full {
+            // The full wait a dropped-once pipeline was owed has been
+            // spent: the drop is consumed, and later frames fall back
+            // to the wait-once shortcut above instead of waiting in
+            // full at every ask.
+            p.dropped_once.store(false, Ordering::Relaxed);
+        } else if dropped_once_lasting() && !p.dropped_once.swap(true, Ordering::Relaxed) {
+            DROPPED_ONCE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p.key.clone());
+            tracing::info!(key = p.key, "a pipeline was dropped once; its next ask waits in full");
+        }
     }
 }
 
@@ -718,12 +886,20 @@ mod tests {
         assert!(!p.screen);
         // The first wait spends its (short) budget and times out with the
         // pipeline still unmade.
-        wait_with_budget(&p, 1000, false, Duration::from_millis(10));
+        wait_with_budget(&p, 1000, 1, Duration::from_millis(10), false);
         assert!(p.waited_out.load(Ordering::Relaxed));
-        // The next frame's wait returns at once, spending nothing.
+        // A pipeline dropped once is owed one full wait at its next ask
+        // (VICTORY_DROPPED_ONCE_LASTING); drive that ask with a short
+        // budget in full, as wait() does with the frame's own budget.
+        // The full wait consumes the drop.
+        assert!(p.dropped_once.load(Ordering::Relaxed));
+        wait_with_budget(&p, 1001, 1, Duration::from_millis(10), true);
+        assert!(!p.dropped_once.load(Ordering::Relaxed));
+        // After that, later frames' waits return at once, spending
+        // nothing.
         let started = Instant::now();
-        wait(&p, 1001);
-        assert!(started.elapsed() < Duration::from_millis(50), "second wait took {:?}", started.elapsed());
+        wait(&p, 1002);
+        assert!(started.elapsed() < Duration::from_millis(50), "later wait took {:?}", started.elapsed());
     }
 
     #[test]
@@ -967,6 +1143,7 @@ mod tests {
             ambient: None,
             probe: None,
             translated: OnceLock::from(None),
+            conservative: OnceLock::from(None),
         })
     }
 

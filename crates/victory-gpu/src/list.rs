@@ -819,12 +819,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
+        // With precise tracking (`VICTORY_PRECISE_BARRIERS` /
+        // `VICTORY_BARRIER_MERGE`), a list with no outstanding unordered
+        // or general work since its last barrier needs no global wait.
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            let need = crate::submission::take_global_barrier(std::ptr::from_ref(list) as usize);
+            if need != crate::submission::BarrierNeed::None {
+                host.push(UAV_BARRIER);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
         }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1033,6 +1039,8 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        // For precise barriers: a copy is general GPU work on this list.
+        crate::submission::mark_gpu_work(std::ptr::from_ref(list) as usize, 0);
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the

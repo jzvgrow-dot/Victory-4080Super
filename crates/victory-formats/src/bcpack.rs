@@ -359,7 +359,21 @@ fn build_ctrl7_meta(ctrl: u16) -> Ctrl7Meta {
     }
 }
 
+/// Bytes of the format's constant tables embedded in this crate, when a
+/// copy is available to embed. The tables are format constants; a build
+/// without them reports that from [`Tables::builtin`] and callers fall
+/// back to a table file supplied at run time.
+pub const BUILTIN_TABLES: Option<&[u8]> = None;
+
 impl Tables {
+    /// The embedded constant tables, parsed once per call.
+    pub fn builtin() -> Result<Tables, Error> {
+        match BUILTIN_TABLES {
+            Some(bytes) => Tables::parse(bytes),
+            None => Err(Error("no BCPack tables embedded in this build")),
+        }
+    }
+
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
     /// frequency of each of its symbols), the rank tables (BC1 256 B, BC3
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
@@ -1808,6 +1822,40 @@ fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
         block_base += n;
     }
     Ok(())
+}
+
+/// Whether the packed BC7 fast path is used (`VICTORY_BCPACK_FAST_BC7`;
+/// on unless `0`). The path needs BMI2, checked at run time; without it
+/// the plain decoder runs either way.
+pub fn fast_bc7() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BCPACK_FAST_BC7").is_none_or(|v| v != "0")
+            && std::is_x86_feature_detected!("bmi2")
+    })
+}
+
+/// The bits of `value` selected by `mask`, packed down to the low bits:
+/// the BMI2 parallel-bits-extract the BC7 fast path uses to unpack a
+/// block's packed index fields in one instruction per field group.
+pub fn packed_bits(value: u64, mask: u64) -> u64 {
+    if fast_bc7() {
+        // SAFETY: `fast_bc7` checked the bmi2 feature at run time.
+        unsafe { core::arch::x86_64::_pext_u64(value, mask) }
+    } else {
+        let mut out = 0u64;
+        let mut m = mask;
+        let mut shift = 0;
+        while m != 0 {
+            let bit = m & m.wrapping_neg();
+            if value & bit != 0 {
+                out |= 1 << shift;
+            }
+            shift += 1;
+            m &= m - 1;
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -3727,3 +3775,4 @@ mod tests {
         }
     }
 }
+

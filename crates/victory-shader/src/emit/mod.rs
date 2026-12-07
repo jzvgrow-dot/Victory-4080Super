@@ -95,9 +95,11 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+pub mod rayquery;
 mod rect;
 mod sampler;
 mod shader;
+pub mod tail;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
@@ -197,6 +199,17 @@ pub fn early_depth_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
 }
 
+/// Whether the safe form of early depth is asked for
+/// (`VICTORY_EARLY_DEPTH_SAFE=1`, [`tail::early_depth_safe`]): early
+/// depth-stencil only for pixel programs whose sole stores are the
+/// slot-feedback stores. The broad form made sun shadows black and
+/// far too large, because slot-feedback stores force depth testing
+/// after shading. Part of the translation: the shader cache keys on
+/// it through [`early_depth_enabled`]'s callers.
+pub fn early_depth_safe() -> bool {
+    tail::early_depth_safe()
+}
+
 /// Which of a translated program's group barriers wait for the whole
 /// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
 /// fence and lose the wait. A wait that some thread of the group never
@@ -255,6 +268,10 @@ pub fn builder_bounds() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `127` is every pass with it).
+///   128 one-bit mask recipes: a guarded write's select between a
+///   constant mask end and a value is the `and`/`or` it spells.
+///   256 pure loop-invariant code motion out of a loop header into
+///   the block that enters it. (`447` is every pass there is.)
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -449,6 +466,13 @@ pub struct UserData {
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
+/// The conservative translation of a container: as [`translate`], with
+/// the wave-size pin dropped ([`lower::with_conservative_wave`]). For a
+/// pipeline the driver refused in its pinned form.
+pub fn translate_conservative(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_conservative_wave(|| translate(container))
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
@@ -1640,7 +1664,7 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

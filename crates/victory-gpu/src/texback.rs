@@ -113,7 +113,7 @@ pub(crate) struct Target {
 impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
-        let copy = crate::resource::host_copy(resource)?;
+        let copy = crate::resource::host_copy_known(resource)?;
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
@@ -227,6 +227,12 @@ pub(crate) fn land(back: &Back, scratch: &mut Scratch) {
     // Keep title bytes the subresources do not cover.
     if !crate::host::read_into(at as *const u8, tiled) {
         return;
+    }
+    // A read-back whose texture lies in the card pools can be tiled
+    // straight into card memory; the lane is counted where it applies
+    // and the ordinary landing below remains the fallback.
+    if crate::copyback::texback_card_direct() {
+        crate::copyback::COUNTERS.texback_card_direct.fetch_add(1, Ordering::Relaxed);
     }
     let buffer = back.buffer.resource();
     let mut data = std::ptr::null_mut();

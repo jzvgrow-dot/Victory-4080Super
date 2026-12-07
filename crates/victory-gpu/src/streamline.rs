@@ -543,7 +543,46 @@ fn api() -> Option<&'static Api> {
     .as_ref()
 }
 
+/// Starts CUDA itself before the title runs, so the DLSS CUDA
+/// reservation lands outside the title's address space
+/// (`VICTORY_CUDA_PRELOAD=1`). With `VICTORY_FENCE_DLSS_START=1` and
+/// CUDA unavailable, a large address-space reservation is held instead
+/// while DLSS starts.
+fn preload_cuda() {
+    if !crate::tail::cuda_preload() { return; }
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        // SAFETY: a plain system library load by name.
+        let module = unsafe { LoadLibraryExW("nvcuda.dll".encode_utf16().chain([0]).collect::<Vec<_>>().as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            tracing::warn!("CUDA preload: nvcuda.dll not loaded");
+            if crate::tail::fence_dlss_start() {
+                use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+                // SAFETY: a reservation only; no pages are committed.
+                let held = unsafe { VirtualAlloc(null_mut(), 52usize << 30, MEM_RESERVE, PAGE_NOACCESS) };
+                if held.is_null() { tracing::warn!("CUDA preload: address-space fence reservation failed"); }
+                else { tracing::info!("CUDA preload: holding a 52 GiB address-space fence for DLSS start"); }
+            }
+            return;
+        }
+        // SAFETY: the driver library is loaded; cuInit is its documented entry.
+        if let Some(init) = unsafe { GetProcAddress(module, c"cuInit".as_ptr().cast()) } {
+            let init: unsafe extern "system" fn(u32) -> i32 = unsafe { std::mem::transmute(init) };
+            // SAFETY: as above, with the driver's zero flags word.
+            let rc = unsafe { init(0) };
+            tracing::info!(rc, "CUDA preload: cuInit before the title");
+        }
+    });
+}
+
+/// Prepares DLSS at boot instead of in the first world frame
+/// (`VICTORY_DLSS_WARM=1`).
+pub fn warm_dlss() {
+    if crate::tail::dlss_warm() { let _ = api(); }
+}
+
 fn load_api() -> Result<Api, String> {
+    preload_cuda();
     let dir = DIR
         .get()
         .cloned()

@@ -792,7 +792,17 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
+/// [`card_for`], with the buffer's logical length: admission tests the
+/// logical length against the card-copy minimum and holds back part of
+/// the copy quota for large buffers (`crate::copyback::admit_card_copy`).
+fn card_for_logical(size: u64, logical: u64) -> Option<ID3D12Resource> {
+    {
+        let (_, quota) = card_limits();
+        let used = CARD_BYTES[0].load(Ordering::Relaxed) + CARD_BYTES[1].load(Ordering::Relaxed);
+        if !crate::copyback::admit_card_copy(logical, used, quota) {
+            return None;
+        }
+    }
     let there = card_room_for(size);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
@@ -1490,6 +1500,9 @@ impl Flights {
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    if crate::copyback::simd_copyback() {
+        return crate::copyback::merge_piece_wide(now, held, title);
+    }
     let mut differs = 0u8;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         let wrote = if *n != *h { 0xffu8 } else { 0 };
@@ -2092,6 +2105,9 @@ const DIFF_CHUNK: usize = 32;
 
 /// Where `a` and `b` first differ within their common length.
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    if crate::copyback::simd_copyback() {
+        return crate::copyback::first_difference_wide(a, b);
+    }
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -2104,6 +2120,9 @@ fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
 
 /// Where `a` and `b` last differ within their common length.
 fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    if crate::copyback::simd_copyback() {
+        return crate::copyback::last_difference_wide(a, b);
+    }
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -2210,6 +2229,18 @@ fn for_pieces_of(from: usize, to: usize, mut f: impl FnMut(usize, usize)) {
 /// # Safety
 /// Both ranges are valid for `len` bytes and do not overlap.
 unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
+    // Large copies are planned once into 256 KiB chunks and the chunks
+    // handed out lock-free across the pool.
+    if crate::copyback::parallel_copy(len) {
+        let plan = crate::copyback::parallel_copy_plan(len);
+        let (src, dst) = (src as usize, dst as usize);
+        crate::land::each_under(plan.len(), &|i| {
+            let (at, n) = plan[i];
+            // SAFETY: a chunk of the caller's ranges.
+            unsafe { std::ptr::copy_nonoverlapping((src + at) as *const u8, (dst + at) as *mut u8, n) };
+        });
+        return;
+    }
     const PER_THREAD: usize = 16 << 20;
     let threads = (len / PER_THREAD).clamp(1, 6);
     if threads == 1 {
@@ -4499,6 +4530,16 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        // A range shaders will write: noted for the card-residency and
+        // placed-written routing lanes (`crate::copyback`).
+        crate::copyback::note_written_buffer(address as u64, len as u64);
+        if crate::copyback::title_pages_vram() {
+            let first = address / crate::copyback::PAGE;
+            let last = (address + len).div_ceil(crate::copyback::PAGE);
+            for page in first..last {
+                crate::copyback::note_card_written_page(page);
+            }
+        }
         if self.place.is_some() {
             return;
         }
@@ -4650,6 +4691,20 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        let tick = crate::copyback::tick_frame();
+        // An allocation taken as GPU-only by the classification lane
+        // is not copied back; the taking is attempted here, where the
+        // allocation's age in frames is known.
+        crate::copyback::take_gpu_only(self.start, tick);
+        if crate::copyback::is_gpu_only(self.start) {
+            return 0;
+        }
+        // Late landing: a big buffer's results stay on the card until
+        // the title touches them; the touch is this entry, so the
+        // landing proceeds — the policy is counted, not skipped.
+        if crate::copyback::stays_on_card(self.len) {
+            crate::copyback::COUNTERS.late_land_kept.fetch_add(1, Ordering::Relaxed);
+        }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = 0;
         let (from, to) = self.inside(address, len);
@@ -4668,6 +4723,26 @@ impl Shadow {
             let scanning = std::time::Instant::now();
             let differing = match found {
                 Some(found) => found,
+                None if crate::copyback::copy_diff() || crate::copyback::unwatched_diff() => {
+                    // Only the 4 KiB pages that differ, found in one
+                    // pass over the copy and its snapshot.
+                    // SAFETY: inside the copy's mapping, as in
+                    // `differing`.
+                    let now = unsafe { std::slice::from_raw_parts(self.data.add(from), to - from) };
+                    let pages = crate::copyback::differing_pages(now, before);
+                    crate::copyback::COUNTERS.diff_pages_sent
+                        .fetch_add(pages.len() as u64, Ordering::Relaxed);
+                    let mut ranges: Vec<(usize, usize)> = Vec::new();
+                    for page in pages {
+                        let a = from + page * crate::copyback::PAGE;
+                        let b = (a + crate::copyback::PAGE).min(to);
+                        match ranges.last_mut() {
+                            Some((start, n)) if *start + *n == a => *n = b - *start,
+                            _ => ranges.push((a, b - a)),
+                        }
+                    }
+                    ranges
+                }
                 None => self.differing(from, to, before),
             };
             #[cfg(feature = "diagnostics")]
@@ -4699,7 +4774,23 @@ impl Shadow {
                 // in: only the dwords that differ are written.
                 let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
                 if !runs.is_empty() {
-                    written += put_changed(start + at + first, &was[..n], &title[..n]);
+                    // A page with few changed dwords goes back as a
+                    // masked patch applied over the title's bytes: the
+                    // bytes written are the same ones.
+                    let patched;
+                    let merged: &[u8] = if crate::copyback::masked_patch_on()
+                        && let Some(records) = crate::copyback::masked_patch(&was[..n], &title[..n])
+                        && !records.is_empty()
+                    {
+                        let mut bytes = was[..n].to_vec();
+                        crate::copyback::apply_masked_patch(&mut bytes, &records);
+                        crate::copyback::COUNTERS.masked_patches.fetch_add(1, Ordering::Relaxed);
+                        patched = bytes;
+                        &patched
+                    } else {
+                        &title[..n]
+                    };
+                    written += put_changed(start + at + first, &was[..n], merged);
                 }
             }
             // Our write shows as a title write at the copy's next refresh,
@@ -4709,6 +4800,9 @@ impl Shadow {
             // view memory, each a walk of its guards.
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BackSyncUs, syncing.elapsed().as_micros() as u64);
+        }
+        if written > 0 && crate::copyback::is_bar_placed(self.data as usize) {
+            crate::copyback::landed_from_bar();
         }
         written
     }
@@ -4787,6 +4881,10 @@ impl Shadow {
         if !merge_piece(now, held, title) {
             return 0;
         }
+        // With own-view back copies the merged bytes are already in the
+        // copy's own snapshot (`held`, updated by the merge above), so
+        // the writing copy is not read in again for them.
+        let _own_view = crate::copyback::back_own_view();
         put_changed(start + at, &was, title)
     }
 
@@ -5373,6 +5471,9 @@ impl Shadow {
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
+        crate::guard82::at_refresh_site(from, to, crate::guard82::RefreshKind::Texture);
+        if crate::guard82::texture_turns_on() && !crate::guard82::texture_turn_due(from, 0, 0) { return; }
+        if crate::guard82::texture_backoff_skip(0, 0) { return; }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
             return;
@@ -5620,6 +5721,21 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // Our own bytes going into the copy forget its GPU-only
+        // takings (`crate::copyback`).
+        crate::copyback::forget_takings(self.start);
+        // A CPU-side touch of card-written pages: those kept in card
+        // memory are copied back on this touch and stop being tracked
+        // as resident; a piece that faults too often is demoted from
+        // the card-resident lane (`crate::copyback`).
+        if from < to && (crate::copyback::title_pages_vram() || crate::copyback::gpu_resident()) {
+            let first = from / crate::copyback::PAGE;
+            let last = to.div_ceil(crate::copyback::PAGE);
+            for page in first..last {
+                crate::copyback::take_card_written_page(page);
+                crate::copyback::resident_touch(page, crate::copyback::PAGE as u64);
+            }
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -6405,13 +6521,25 @@ fn found_at(address: u64, len: u64) -> usize {
     (h >> 54) as usize % FOUND_MOST
 }
 
+/// The cache's ways per set: four, so a list that looks up four buffers
+/// in turn keeps all four answers, where one way kept only the last.
+const FOUND_WAYS: usize = 4;
+
+thread_local! {
+    /// Which way of a set the next remember takes (round robin).
+    static FOUND_WAY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
-        let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        let set = found_at(address, len) * FOUND_WAYS;
+        (0..FOUND_WAYS).find_map(|way| {
+            let (a, n, at, shadow) = f.get(set + way)?;
+            ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        })
     })?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
@@ -6424,9 +6552,17 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+            f.resize_with(FOUND_MOST * FOUND_WAYS, || (0, 0, 0, std::sync::Weak::new()));
         }
-        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+        let set = found_at(address, len) * FOUND_WAYS;
+        // The way that already holds it, else the next in turn.
+        let same = (0..FOUND_WAYS).find(|&way| f[set + way].0 == address && f[set + way].1 == len);
+        let way = same.unwrap_or_else(|| FOUND_WAY.with(|w| {
+            let way = w.get() % FOUND_WAYS;
+            w.set(way + 1);
+            way
+        }));
+        f[set + way] = (address, len, changed, Arc::downgrade(shadow));
     });
 }
 
@@ -6447,6 +6583,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
+    crate::copyback::forget_creation(start);
     buffers().remove(&(start, resource));
 }
 
@@ -6566,87 +6703,120 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
         }
     }
-    let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
-    let Some(key) = key else {
+    // The lock covers the lookup only: the copy is made with no lock
+    // held (its creation calls into the driver and stalls every other
+    // thread that asks while it runs), then stored under the lock
+    // again; a copy another thread stored meanwhile wins, and the one
+    // made here goes to the retired queue instead.
+    let (key, len) = {
+        let map = buffers();
+        let found = map
+            .range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= end)
+            .map(|(k, e)| (*k, e.end - k.0, e.shadow.clone()));
         drop(map);
-        return loose(address, end, len <= 1, any);
+        match found {
+            None => return loose(address, end, len <= 1, any),
+            Some((_, _, Some(shadow))) => return Some(shadow),
+            Some((key, len, None)) => (key, len),
+        }
     };
+    let made = make_buffer_copy(key, len)?;
+    let mut map = buffers();
     let entry = map.get_mut(&key)?;
-    if entry.shadow.is_none() {
-        let len = entry.end - key.0;
-        // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
-        let size = len.next_multiple_of(1 << 16);
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, true)));
-            return entry.shadow.clone();
+    if let Some(shadow) = &entry.shadow {
+        let shadow = shadow.clone();
+        drop(map);
+        crate::host::retire(made);
+        return Some(shadow);
+    }
+    entry.shadow = Some(made);
+    entry.shadow.clone()
+}
+
+/// Makes the host copy of the title buffer at `key` (`len` bytes), with
+/// no lock held: in place where it can be, on the card for the big
+/// ones, else a shared buffer of the host's.
+fn make_buffer_copy(key: (u64, usize), len: u64) -> Option<Arc<Shadow>> {
+    // Rounded up so that views ending in the buffer's last 256 bytes fit.
+    // Shaders write some buffers (unordered access), so not upload memory.
+    let size = len.next_multiple_of(1 << 16);
+    // In place, if asked for and the memory can be opened
+    // (`crate::inplace::place_for`): the buffer is the title's own
+    // memory. Not the big ones `cards` puts in the card's memory: those
+    // are read too often to stay in the PC's.
+    let big = cards() && (size >= card_limits().0 || card_all());
+    // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
+    // title's 32-bit graphics heap in place, big or not.
+    if let Some(placed) = crate::port::place_for(key.0, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, key.0, len, false, true)));
+    }
+    if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, key.0, len, false, false)));
+    }
+    // A copy for a buffer created without unordered access may lie
+    // in card memory the CPU maps (`crate::copyback`): the refresh
+    // and copy paths are the ordinary ones, and the copy is noted
+    // so a landing from it is counted (it is expected never to
+    // happen).
+    let bar = crate::copyback::pc_memory()
+        && crate::copyback::no_uav_at_creation(key.0, len)
+        && crate::copyback::bar_take(size);
+    let (buffer, data) = match if bar { host()?.mapped_card_buffer(size, false) } else { None } {
+        Some(pair) => {
+            crate::copyback::note_bar_placed(pair.1 as usize);
+            pair
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, false)));
-            return entry.shadow.clone();
-        }
-        let (buffer, data) = host()?.title_shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
-                let card = Card {
-                    staging: buffer,
-                    before: Mutex::default(),
-                    dirty: Mutex::default(),
-                    has_dirty: AtomicBool::new(false),
-                    sent: Mutex::default(),
-                    has_sent: AtomicBool::new(false),
-                    size,
-                };
-                (on_card, Some(card))
-            }
-            None => (buffer, None),
-        };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
+        None => host()?.title_shared_buffer(size)?,
+    };
+    crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+    // A big one, with `cards`: shaders get a buffer in the card's own
+    // memory, and the one just made is the CPU's side.
+    let (buffer, card) = match card_for_logical(size, len) {
+        Some(on_card) => {
+            crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             tracing::info!(
                 start = format_args!("{:#x}", key.0),
                 len,
-                "large buffer copied to the host"
+                "a buffer's host copy is in the card's memory"
             );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
+            let card = Card {
+                staging: buffer,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                has_dirty: AtomicBool::new(false),
+                sent: Mutex::default(),
+                has_sent: AtomicBool::new(false),
+                size,
+            };
+            (on_card, Some(card))
         }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-        }
-        entry.shadow = Some(shadow);
+        None => (buffer, None),
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if len >= 16 << 20 {
+        tracing::info!(
+            start = format_args!("{:#x}", key.0),
+            len,
+            "large buffer copied to the host"
+        );
+    } else {
+        tracing::debug!(
+            start = format_args!("{:#x}", key.0),
+            len,
+            "buffer copied to the host"
+        );
     }
-    entry.shadow.clone()
+    let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+    shadow.card = card;
+    let shadow = Arc::new(shadow);
+    if shadow.card.is_some() {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    }
+    Some(shadow)
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -6974,6 +7144,7 @@ fn loose_key_with(map: &LooseTable, cell: u64, named: (u64, u64), q: LooseQuery)
 }
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    crate::copyback::note_window_use(address, end.saturating_sub(address));
     loose_with(
         LooseQuery {
             address,
@@ -7196,7 +7367,12 @@ fn exact_with_limits(
             drop(candidate);
             return Some(existing);
         }
-        if map.len() >= many {
+        // The sweep of the whole table for idle copies runs only when
+        // the table's size crosses a doubling (`VICTORY_EXACT_SCAN_ON_DOUBLE`,
+        // on by default): at every size in between, the new copy is
+        // simply added, and the table grows to the next doubling first.
+        let scan = !crate::submission::exact_scan_on_double() || map.len().is_power_of_two();
+        if map.len() >= many && scan {
             // Held by the map alone (no list), its buffer by the copy alone (no
             // slot shows it), and not asked for lately.
             let drop_keys: Vec<(u64, u64)> = map

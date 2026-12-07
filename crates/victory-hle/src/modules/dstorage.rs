@@ -655,7 +655,13 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // Zlib requests decompress across the worker pool by default;
+        // `VICTORY_DSTORAGE_PARALLEL_DECOMPRESS=0` keeps one worker.
+        let workers = if std::env::var_os("VICTORY_DSTORAGE_PARALLEL_DECOMPRESS").is_some_and(|v| v == "0") {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(4, |n| n.get())
+        };
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -1731,10 +1737,20 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         None
     };
+    // Decoded-stream cache: a pure-zlib request the title repeats is
+    // served from the kept decoded bytes instead of inflating again.
+    if tables.is_none() && options & ZLIB != 0 && let Some(bytes) = decoded_cache_get(request) {
+        return into_destination(request, size, |out| {
+            let n = bytes.len().min(out.len());
+            out[..n].copy_from_slice(&bytes[..n]);
+            Ok(n)
+        })
+        .map_err(|hr| fail(hr, "zlib"));
+    }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = retained_buffer(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
@@ -1745,7 +1761,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => {
+            let n = inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?;
+            decoded_cache_put(request, &out[..n]);
+            Ok(n)
+        }
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1754,6 +1774,54 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// The decoded-stream cache (`VICTORY_DECODED_CACHE=1`): decoded bytes
+/// of pure-zlib requests, keyed by the request's source identity. The
+/// cache grows only while its byte total is under its cap
+/// (`VICTORY_DECODED_CACHE_MB`, default 256 MiB), and a single entry
+/// larger than a quarter of the cap is never kept.
+fn decoded_cache() -> Option<&'static std::sync::Mutex<std::collections::HashMap<(usize, u64, u32, u32, u64), Vec<u8>>>> {
+    static CACHE: OnceLock<Option<std::sync::Mutex<std::collections::HashMap<(usize, u64, u32, u32, u64), Vec<u8>>>>> =
+        OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            std::env::var_os("VICTORY_DECODED_CACHE").is_some_and(|v| v == "1").then(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        })
+        .as_ref()
+}
+
+fn decoded_cache_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_DECODED_CACHE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(256)
+            << 20
+    })
+}
+
+fn decoded_cache_key(request: &Request) -> (usize, u64, u32, u32, u64) {
+    (request.source as usize, request.offset, request.source_size, request.destination_size, request.tag)
+}
+
+fn decoded_cache_get(request: &Request) -> Option<Vec<u8>> {
+    decoded_cache()?.lock().unwrap_or_else(|e| e.into_inner()).get(&decoded_cache_key(request)).cloned()
+}
+
+fn decoded_cache_put(request: &Request, bytes: &[u8]) {
+    let Some(cache) = decoded_cache() else { return };
+    let cap = decoded_cache_cap();
+    if (bytes.len() as u64) > cap / 4 {
+        return;
+    }
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let total: u64 = cache.values().map(|v| v.len() as u64).sum();
+    if total.saturating_add(bytes.len() as u64) > cap {
+        return;
+    }
+    cache.insert(decoded_cache_key(request), bytes.to_vec());
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1823,9 +1891,21 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    let path = std::env::var_os("VICTORY_BCPACK_TABLES")
-        .ok_or("set VICTORY_BCPACK_TABLES to the path of your local BCPack format tables")?;
-    read_bcpack_tables(std::path::Path::new(&path))
+    // The embedded constant tables first when a build carries them, then
+    // an explicit path, then a tables file beside the executable.
+    if let Ok(tables) = Tables::builtin() {
+        return Ok(tables);
+    }
+    if let Some(path) = std::env::var_os("VICTORY_BCPACK_TABLES") {
+        return read_bcpack_tables(std::path::Path::new(&path));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let beside = exe.with_file_name("bcpack-tables.bin");
+        if beside.is_file() {
+            return read_bcpack_tables(&beside);
+        }
+    }
+    Err("no BCPack tables: none embedded, VICTORY_BCPACK_TABLES unset, and no bcpack-tables.bin beside the executable".into())
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -1841,6 +1921,32 @@ fn use_bcpack_tables(dir: std::path::PathBuf) {
 fn load_bcpack_tables() -> Result<Tables, String> {
     let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
     read_bcpack_tables(&dir.join("tables.bin"))
+}
+
+/// The texture unpacker's intermediate buffer: kept between requests
+/// (and returned to a small pool on drop is unnecessary here - the
+/// buffer is thread-local) when `VICTORY_DSTORAGE_BUFFERS` is on, so a
+/// world load does not allocate and free it per request.
+fn retained_buffer(size: usize) -> Vec<u8> {
+    thread_local! {
+        static KEPT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if victory_gpu::tail::dstorage_buffers_retain() {
+        KEPT.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            if kept.capacity() >= size {
+                let mut buf = std::mem::take(&mut *kept);
+                buf.clear();
+                buf.resize(size, 0);
+                // The caller owns it for this request; the next request
+                // allocates a fresh retained buffer if this one is gone.
+                return buf;
+            }
+            vec![0; size]
+        })
+    } else {
+        vec![0; size]
+    }
 }
 
 fn read_bcpack_tables(path: &std::path::Path) -> Result<Tables, String> {

@@ -69,6 +69,10 @@ pub(crate) struct Shader {
     pub(crate) probe: Option<crate::lightprobe::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// The conservative translation (no wave-size pin), made only when a
+    /// driver refuses the pinned form's pipeline.
+    #[cfg(windows)]
+    conservative: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -103,6 +107,21 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// A compute program's part in the stand-in for the indirect light,
+/// found by the places its tables bind when its name names none of
+/// them (`VICTORY_AMBIENT_SHAPE=1`, [`crate::ambient::shape`]).
+#[cfg(windows)]
+fn ambient_by_binds(bytes: &[u8]) -> Option<crate::ambient::Role> {
+    if !crate::ambient::shape() {
+        return None;
+    }
+    use victory_shader::{Container, FourCC};
+    let c = Container::parse(bytes).ok()?;
+    let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+    let programs = victory_shader::native_programs(part.data).ok()?;
+    crate::ambient::role_by_binds(&programs)
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -118,11 +137,15 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                ambient: (stage == "compute")
+                    .then(|| crate::ambient::role(bytes).or_else(|| ambient_by_binds(bytes)))
+                    .flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                conservative: OnceLock::new(),
             })
         })
         .clone()
@@ -147,10 +170,37 @@ pub(crate) struct Translated {
 }
 
 #[cfg(windows)]
+thread_local! {
+    /// Whether this thread is making a pipeline from the conservative
+    /// translations (a driver refused the pinned form): [`Shader::translated`]
+    /// answers with them while it is set.
+    static CONSERVATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `make` with this thread's translations conservative.
+#[cfg(windows)]
+pub(crate) fn with_conservative<R>(make: impl FnOnce() -> R) -> R {
+    let before = CONSERVATIVE.replace(true);
+    let result = make();
+    CONSERVATIVE.set(before);
+    result
+}
+
+#[cfg(windows)]
 impl Shader {
+    /// The conservative translation, made on first refusal.
+    pub(crate) fn translated_conservative(&self) -> Option<&Translated> {
+        self.conservative
+            .get_or_init(|| translate_conservative(&self.container).ok())
+            .as_ref()
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
+        if CONSERVATIVE.get() {
+            return self.translated_conservative();
+        }
         self.translated
             .get_or_init(|| {
                 let done = {
@@ -202,6 +252,33 @@ impl Shader {
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
+}
+
+/// As [`translate`], from the conservative host shader (no cache: a
+/// refusal is rare, and the cached build is the pinned form's).
+#[cfg(windows)]
+fn translate_conservative(container: &[u8]) -> Result<Translated, String> {
+    use victory_shader::{Container, FourCC, HwStage};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+        Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host = victory_shader::emit::translate_conservative(container).map_err(|e| e.to_string())?;
+    let stores = programs.is_empty() || programs.iter().any(stores);
+    let threads = programs.iter().find_map(|p| match &p.io {
+        victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
+        _ => None,
+    });
+    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let used = programs
+        .into_iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))
+        .map(|p| p.used)
+        .unwrap_or_default();
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    Ok(Translated { host, threads, used, tables, stores, stores_by_address, picks: Default::default() })
 }
 
 #[cfg(windows)]

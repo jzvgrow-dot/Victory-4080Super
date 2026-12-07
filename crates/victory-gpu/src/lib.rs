@@ -26,6 +26,8 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
+mod copyback;
+#[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
 mod texlate;
@@ -65,9 +67,12 @@ pub mod frame;
 pub mod framegen;
 #[cfg(windows)]
 pub mod streamline;
+pub mod hwrt;
 pub mod menu;
 #[cfg(windows)]
-pub use menu::{menu_open, set_menu_open};
+pub mod tail;
+#[cfg(windows)]
+pub use menu::{menu_items_json, menu_open, set_menu_open};
 /// No menu off Windows: the title never sees one, so input is never
 /// suppressed there.
 #[cfg(not(windows))]
@@ -88,6 +93,8 @@ mod inplace;
 mod port;
 #[cfg(windows)]
 mod port_cbv;
+#[cfg(windows)]
+mod heap_twin;
 #[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]
@@ -141,6 +148,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+pub(crate) mod submission;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
@@ -150,11 +159,18 @@ mod ab;
 mod tdr;
 #[cfg(windows)]
 mod texture;
+/// Texture and VRAM policies for the resource, pool, texture, tiles and
+/// residency paths (switches, rescaled thresholds, pure decisions).
+/// Consulted from those paths; the rest is the policy surface they read.
+#[allow(dead_code)]
+mod texabsorb;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+#[cfg(windows)]
+mod guard82;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]

@@ -24,6 +24,11 @@ struct Arena {
     at: usize,
     /// Per block whether it is handed out.
     taken: Vec<bool>,
+    /// Per block whether a request (one [`Upload::new`]) starts there.
+    /// [`block`] ends a request's span at the next start, so a scan of one
+    /// request's memory does not run on into the requests handed out
+    /// after it.
+    starts: Vec<bool>,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -40,6 +45,14 @@ enum Kind {
 fn low() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_LOW").is_none_or(|v| v != "0"))
+}
+
+/// Whether [`block`] stops at the end of the request that holds the
+/// address (`VICTORY_UPLOAD_SCAN_ONE=0`: the whole run of taken blocks,
+/// as before).
+fn scan_one() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_SCAN_ONE").is_none_or(|v| v != "0"))
 }
 
 /// The first place of `n` free blocks side by side.
@@ -102,12 +115,13 @@ impl Upload {
                 let at = reserve(blocks * BLOCK)?;
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
+                arenas.push(Arena { at, taken: vec![false; blocks], starts: vec![false; blocks] });
                 (arenas.len() - 1, 0)
             }
         };
         let arena = &mut arenas[a];
         arena.taken[first..first + n].fill(true);
+        arena.starts[first] = true;
         let at = arena.at + first * BLOCK;
         // SAFETY: the blocks are the arena's and nobody else's now.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
@@ -129,17 +143,31 @@ impl Drop for Upload {
         if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at)) {
             let first = (at - arena.at) / BLOCK;
             arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
+            // The start record goes with the request: a later request that
+            // reuses this space records its own start, and this one must
+            // not bound it.
+            arena.starts[first] = false;
         }
     }
 }
 
 /// The block handed out that holds `address`: its start and bytes (whole
-/// [`BLOCK`]s).
+/// [`BLOCK`]s). The span ends with the request that holds `address` (the
+/// next request's start bounds it), not with the run of taken blocks:
+/// requests are handed out side by side, and a scan of one request's
+/// memory is not a scan of every request after it
+/// (`VICTORY_UPLOAD_SCAN_ONE=0`: the whole run, as before).
 pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
     let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
     let arena = arenas.iter().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&address))?;
     let first = (address - arena.at) / BLOCK;
-    let n = arena.taken[first..].iter().take_while(|t| **t).count();
+    let mut n = arena.taken[first..].iter().take_while(|t| **t).count();
+    if scan_one() && n > 1 {
+        // The first start past this request's own first block ends it.
+        if let Some(next) = arena.starts[first + 1..first + n].iter().position(|s| *s) {
+            n = next + 1;
+        }
+    }
     (n > 0).then_some((arena.at + first * BLOCK, n * BLOCK))
 }
 
@@ -167,6 +195,41 @@ mod tests {
         // SAFETY: the bytes were handed out.
         unsafe { d.start().add(ARENA).write(1) };
         drop(b);
+    }
+
+    /// Two requests handed out side by side: `block` on an address in the
+    /// first returns only the first request's span, and after the first
+    /// is dropped and its space reused, the bound follows the new
+    /// request there.
+    #[test]
+    fn a_block_ends_with_its_request() {
+        if !scan_one() {
+            return;
+        }
+        // Other tests share the arenas, so ask until a pair lands adjacent.
+        let mut held: Vec<Option<Upload>> = Vec::new();
+        let mut first_of_pair = None;
+        for _ in 0..64 {
+            let mut a = Upload::new(1).unwrap();
+            let mut b = Upload::new(1).unwrap();
+            let (pa, pb) = (a.start() as usize, b.start() as usize);
+            held.push(Some(a));
+            held.push(Some(b));
+            if pb == pa + BLOCK {
+                first_of_pair = Some(held.len() - 2);
+                break;
+            }
+        }
+        let i = first_of_pair.expect("no adjacent pair in 64 tries");
+        let pa = held[i].as_mut().unwrap().start() as usize;
+        assert_eq!(block(pa), Some((pa, BLOCK)), "the second request's block is not the first's span");
+        assert_eq!(block(pa + BLOCK), Some((pa + BLOCK, BLOCK)));
+        // The first request goes; whoever reuses its space is bounded by
+        // its own start there, not by the dropped request's record.
+        drop(held[i].take());
+        let mut c = Upload::new(1).unwrap();
+        let pc = c.start() as usize;
+        assert_eq!(block(pc), Some((pc, BLOCK)), "the bound follows the request now at the space");
     }
 
     #[test]
