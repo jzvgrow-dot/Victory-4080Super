@@ -1278,7 +1278,10 @@ mod tests {
 
     #[test]
     fn admission_reserves_room_for_large_buffers() {
-        let quota = 1 << 30;
+        // The reserve is an eighth of the quota, capped at 64 MiB; an
+        // eighth of 512 MiB is exactly the cap, so the assertions below
+        // exercise the uncapped eighth at the cap boundary.
+        let quota = 1 << 29;
         assert!(!admit_card_copy(32 << 10, 0, quota));
         assert!(admit_card_copy(1 << 20, 0, quota));
         // Small buffers may not spend the reserved eighth.
