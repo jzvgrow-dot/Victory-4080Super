@@ -1591,6 +1591,17 @@ mod tests {
         fake_with(false)
     }
 
+    /// Hub polls read the process-global menu flag
+    /// (`victory_gpu::menu_open`), which
+    /// `menu_open_suppresses_new_input_until_it_closes` flips for one
+    /// poll. Fake-hub tests take turns so no poll lands in that window;
+    /// a poisoned lock only means another hub test already failed.
+    static HUB_TESTS: Mutex<()> = Mutex::new(());
+
+    fn hub_tests() -> MutexGuard<'static, ()> {
+        HUB_TESTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn fake_with(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
         let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
@@ -1718,6 +1729,7 @@ mod tests {
 
     #[test]
     fn mouse_readings_connect_and_disconnect_in_both_pad_modes() {
+        let _hub_tests = hub_tests();
         for one_pad in [false, true] {
             let (hub, host) = fake_with(one_pad);
             let log = Log::default();
@@ -1761,6 +1773,7 @@ mod tests {
 
     #[test]
     fn pads_connect_report_and_disconnect() {
+        let _hub_tests = hub_tests();
         let (hub, host) = fake();
         let log = Log::default();
         register(hub, GAMEPAD_KIND, 2, &log);
@@ -1822,6 +1835,7 @@ mod tests {
 
     #[test]
     fn keys_feed_the_keyboard_and_the_stand_in_pad() {
+        let _hub_tests = hub_tests();
         let (hub, host) = fake();
         let log = Log::default();
         register(hub, KEYBOARD_KIND, 2, &log);
@@ -1858,6 +1872,7 @@ mod tests {
 
     #[test]
     fn menu_open_suppresses_new_input_until_it_closes() {
+        let _hub_tests = hub_tests();
         let (hub, host) = fake();
         let log = Log::default();
         register(hub, KEYBOARD_KIND, 2, &log);
@@ -1891,6 +1906,7 @@ mod tests {
 
     #[test]
     fn a_host_pad_feeds_the_one_pad_which_never_goes() {
+        let _hub_tests = hub_tests();
         let (hub, host) = fake_with(true);
         let log = Log::default();
         register(hub, GAMEPAD_KIND, 2, &log);
@@ -1926,6 +1942,7 @@ mod tests {
 
     #[test]
     fn async_enumeration_waits_for_the_poll_and_unregistering_stops_callbacks() {
+        let _hub_tests = hub_tests();
         let (hub, host) = fake();
         let log = Log::default();
         let token = register(hub, GAMEPAD_KIND, ASYNC_ENUMERATION, &log);
@@ -1942,6 +1959,7 @@ mod tests {
 
     #[test]
     fn unregistering_waits_for_a_running_callback() {
+        let _hub_tests = hub_tests();
         use std::sync::atomic::AtomicBool;
         static INSIDE: AtomicBool = AtomicBool::new(false);
         static LEAVE: AtomicBool = AtomicBool::new(false);
@@ -2015,6 +2033,7 @@ mod tests {
 
     #[test]
     fn devices_are_found_by_id_and_rumble_reaches_the_host() {
+        let _hub_tests = hub_tests();
         let (hub, host) = fake();
         host.lock().unwrap().pads[2] = Some(PadState::default());
         hub.poll();
