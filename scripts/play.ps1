@@ -8,7 +8,8 @@
 # -WarmPipelines  before launch, warm pipelines used in previous runs
 # -Preload      translate every shader first, then start (the F1 menu's PRELOAD SHADERS asks for it with VICTORY_PRELOAD=1)
 # -Console      series-x (the default) or series-s: the console the title takes this PC for
-# -FrameGen     AMD frame generation
+# -FrameGen     frame generation: AMD's (Series S), or NVIDIA DLSS-G in a fg-dlssg build carrying
+#               NVIDIA's runtime (scripts\stage-streamline.ps1; Series S and Series X)
 # -Fsr / -Dlss  PC upscaling in Series S (quality, balanced or performance)
 # -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance)
 # -Dlss4K       NVIDIA DLSS at 3840x2160 (quality, balanced or performance); FSR if it cannot start
@@ -261,10 +262,18 @@ if (-not $NoPanel) { $settings.VICTORY_PANEL = '1' }
 # The frame-rate line at the top of the picture while the panel and the menu
 # are down (the F1 menu's FPS AT THE TOP turns it off).
 $settings.VICTORY_FPS_LINE = '1'
-# Frame generation is Series S only here. It is armed when the start asks
-# for it (the menu's saved choice, or -FrameGen); a run that started with
-# it can be switched off and on from the F1 menu while playing.
-if ($fgWanted -eq '2' -and $Console -eq 'series-s') { $settings.VICTORY_FRAMEGEN = '1' }
+# Frame generation is armed when the start asks for it (the menu's saved
+# choice, or -FrameGen). Series S: AMD's, or NVIDIA DLSS-G in a fg-dlssg
+# build. Series X: NVIDIA DLSS-G only, when the build carries NVIDIA's
+# Streamline runtime (scripts\stage-streamline.ps1); it generates from the
+# title's own rendering at the title's own resolution, and asks for no
+# upscaler here.
+$dlssG = Join-Path $PSScriptRoot "..\target\$Build\streamline\sl.dlss_g.dll"
+if ($fgWanted -eq '2') {
+    if ($Console -eq 'series-s') { $settings.VICTORY_FRAMEGEN = '1' }
+    elseif (Test-Path -LiteralPath $dlssG) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FG_SERIES_X = '1' }
+    else { Write-Host "Frame generation on Series X needs NVIDIA DLSS-G: a fg-dlssg build with scripts\stage-streamline.ps1 run for it. Starting without." }
+}
 if ($Fsr -or $Dlss) {
     $settings.Remove('VICTORY_UPSCALER')
     $settings.Remove('VICTORY_RENDER_SCALE')

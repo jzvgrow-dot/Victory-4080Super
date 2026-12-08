@@ -66,10 +66,20 @@ const BOOLEAN_TRUE: u8 = 1;
 const BOOLEAN_INVALID: u8 = 2;
 // `sl::ResourceLifecycle`: eOnlyValidNow = 0, eValidUntilPresent = 1.
 const LIFECYCLE_ONLY_VALID_NOW: u32 = 0;
-// `sl::PreferenceFlags` defaults (sl_core_types.h): disable CL state
-// tracking | allow OTA | load downloaded plugins, plus frame-based
-// resource tagging (this step tags per frame with slSetTagForFrame).
-const PREFERENCE_FLAGS: u64 = (1 << 0) | (1 << 3) | (1 << 6) | (1 << 7);
+// `sl::PreferenceFlags` (sl_core_types.h): disable CL state tracking, and
+// frame-based resource tagging (tags are set per frame with
+// slSetTagForFrame). Allow OTA and load downloaded plugins only when asked
+// for ([`preference_flags`]).
+const PREFERENCE_FLAGS: u64 = (1 << 0) | (1 << 7);
+const PREFERENCE_ALLOW_OTA: u64 = 1 << 3;
+const PREFERENCE_LOAD_DOWNLOADED_PLUGINS: u64 = 1 << 6;
+
+/// Streamline's preferences: the runtime the build package carries, and
+/// nothing downloaded (NVIDIA's over-the-air plugin updates) unless `ota`
+/// (`VICTORY_STREAMLINE_OTA=1`) asks for it.
+fn preference_flags(ota: bool) -> u64 {
+    if ota { PREFERENCE_FLAGS | PREFERENCE_ALLOW_OTA | PREFERENCE_LOAD_DOWNLOADED_PLUGINS } else { PREFERENCE_FLAGS }
+}
 // `sl::LogLevel::eDefault` = 1; `sl::RenderAPI::eD3D12` = 1;
 // `sl::EngineType::eCustom` = 0.
 const LOG_LEVEL_DEFAULT: u32 = 1;
@@ -1100,7 +1110,7 @@ fn ensure_init(fg: bool) -> Result<(), String> {
         allocate_callback: null(),
         release_callback: null(),
         log_message_callback: null(),
-        flags: PREFERENCE_FLAGS,
+        flags: preference_flags(std::env::var_os("VICTORY_STREAMLINE_OTA").is_some_and(|v| v == "1")),
         features_to_load: features.as_ptr(),
         num_features_to_load: features.len() as u32,
         application_id: 0,
@@ -1972,6 +1982,20 @@ fn build_fg_tags(depth: SrResource, motion: SrResource) -> Result<TaggedResource
     let tags = vec![tag(0, BUFFER_DEPTH), tag(1, BUFFER_MOTION_VECTORS)];
     let formats = [resources[0].native_format, resources[1].native_format, 0];
     Ok(TaggedResources { resources, tags, formats })
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_downloaded_unless_asked_for() {
+        let packaged = preference_flags(false);
+        assert_eq!(packaged & (PREFERENCE_ALLOW_OTA | PREFERENCE_LOAD_DOWNLOADED_PLUGINS), 0);
+        assert_eq!(packaged & (1 << 7), 1 << 7, "frame-based tagging stays on");
+        assert_eq!(packaged & 1, 1, "command-list state tracking stays off");
+        assert_eq!(preference_flags(true), packaged | (1 << 3) | (1 << 6));
+    }
 }
 
 #[cfg(test)]

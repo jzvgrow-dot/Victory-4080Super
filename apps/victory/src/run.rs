@@ -70,9 +70,9 @@ impl Upscaler {
 
 /// `VICTORY_FG_SERIES_X=1` (off by default): frame generation
 /// (`VICTORY_FRAMEGEN=1`) may run on Series X, armed by the upscaler that
-/// serves: only Streamline DLSS started with DLSS-G (a `fg-dlssg` build with
-/// a 4K DLSS profile, `VICTORY_DLSS_4K`, and the Streamline folder). Without
-/// it frame generation stays a Series S matter, as before.
+/// serves ([`fg_unarmed`]): in a `fg-dlssg` build, DLSS-G on whatever hands
+/// it the title's inputs; otherwise only Streamline DLSS started with
+/// DLSS-G. Without it frame generation stays a Series S matter, as before.
 #[cfg(windows)]
 fn fg_series_x() -> bool {
     std::env::var_os("VICTORY_FG_SERIES_X").is_some_and(|v| v == "1")
