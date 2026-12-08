@@ -90,7 +90,7 @@ pub fn finish_submitted() {
 /// signatures, pipeline) is replaced before the list's next draw or
 /// dispatch.
 pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
-    if crate::framegen::requested() {
+    if crate::framegen::waits_before_upscaling() {
         // Finish the prior presentation before opening an upscaler list.
         // AMD's frame generator reuses its preparation buffers across presents.
         crate::queue::wait_before_framegen();

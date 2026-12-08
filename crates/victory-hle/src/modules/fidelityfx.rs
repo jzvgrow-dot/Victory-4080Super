@@ -315,6 +315,13 @@ pub fn use_streamline_sr(dir: Option<&Path>, quality: i32, fg: bool) -> Result<(
     Ok(())
 }
 
+/// The Streamline folder frame generation loads DLSS-G from when no
+/// Streamline DLSS SR starts it (`fg-dlssg` builds, `VICTORY_FRAMEGEN=1`):
+/// set before the first swap chain.
+pub fn use_streamline_dir(dir: &Path) {
+    victory_gpu::streamline::set_dir(dir);
+}
+
 pub fn use_dlss(dir: Option<&Path>, logs: &Path, quality: i32) -> Result<(), String> {
     start_dlss(dir, logs, quality, None)
 }

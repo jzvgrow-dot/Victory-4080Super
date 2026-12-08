@@ -123,6 +123,19 @@ impl Config {
         })
     }
 
+    /// The Streamline folder frame generation uses (DLSS-G, `fg-dlssg`
+    /// builds): the one configured (`VICTORY_STREAMLINE_DIR`,
+    /// `[paths].streamline_dir`), else the build package's own
+    /// `streamline` folder next to the running executable
+    /// ([`packaged_streamline_dir`]). Only frame generation falls back to
+    /// the package's folder: Streamline DLSS SR stays an explicit choice.
+    pub fn streamline_for_framegen(&self) -> Option<PathBuf> {
+        self.streamline_dir.clone().or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            packaged_streamline_dir(exe.parent()?)
+        })
+    }
+
     /// The game directory, or a helpful error if it is not configured.
     pub fn require_game_dir(&self) -> Result<&Path> {
         self.game_dir.as_deref().context(
@@ -158,6 +171,14 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 }
 
 /// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
+/// The `streamline` folder a build package carries next to `exe_dir`'s
+/// executable (`scripts/stage-streamline.ps1` puts NVIDIA's runtime
+/// there), if it has the interposer. Nothing is downloaded or searched for.
+pub fn packaged_streamline_dir(exe_dir: &Path) -> Option<PathBuf> {
+    let dir = exe_dir.join("streamline");
+    dir.join("sl.interposer.dll").is_file().then_some(dir)
+}
+
 fn default_dir(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
@@ -165,6 +186,23 @@ fn default_dir(name: &str) -> Result<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
     Ok(base.join("victory").join(name))
+}
+
+#[cfg(test)]
+mod streamline_tests {
+    use super::*;
+
+    #[test]
+    fn the_packaged_streamline_folder_is_the_one_next_to_the_executable() {
+        let root = std::env::temp_dir().join(format!("victory-sl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("streamline")).unwrap();
+        assert_eq!(packaged_streamline_dir(&root), None, "no interposer, no folder");
+        std::fs::write(root.join("streamline").join("sl.interposer.dll"), b"").unwrap();
+        assert_eq!(packaged_streamline_dir(&root), Some(root.join("streamline")));
+        assert_eq!(packaged_streamline_dir(&root.join("elsewhere")), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

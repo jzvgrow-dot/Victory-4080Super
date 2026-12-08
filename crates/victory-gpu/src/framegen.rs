@@ -499,11 +499,10 @@ pub(crate) fn swap_chain(
     device: &ID3D12Device,
     frame: u64,
 ) -> Option<IDXGISwapChain3> {
-    // The Streamline provider has no proxy swap chain: the interposer
-    // intercepts Present on the real one. Arm FG (slInit + feature
-    // loads + Reflex) and hand back the plain chain, so the presenter
-    // routes its presents through `present`'s Streamline arm. A
-    // failure here means FG stays off and the host falls back to its
+    // The Streamline provider: arm FG (slInit + feature loads + Reflex)
+    // and hand back a chain made by the interposer's factory, so the
+    // presenter routes its presents through `present`'s Streamline arm.
+    // A failure here means FG stays off and the host falls back to its
     // own plain chain.
     #[cfg(feature = "fg-dlssg")]
     {
@@ -696,12 +695,31 @@ fn make_context(api: &Api, state: &State, input: &Inputs<'_>) -> Option<Arc<Cont
     }))
 }
 
+#[cfg_attr(feature = "fg-dlssg", allow(unreachable_code))]
 pub(crate) fn prepare(
     list: &ID3D12GraphicsCommandList,
     title_list: crate::object::This,
     input: Inputs<'_>,
 ) -> Option<Preparation> {
     if !requested() {
+        return None;
+    }
+    // DLSS-G: the inputs set the frame's constants and are kept for the
+    // present's tags; nothing is prepared on the list (`streamline`).
+    #[cfg(feature = "fg-dlssg")]
+    {
+        let _ = title_list;
+        use crate::streamline::SrResource;
+        crate::streamline::frame_inputs(
+            list.as_raw(),
+            SrResource { ptr: input.depth.as_raw(), state: native_state(input.depth_state) },
+            SrResource { ptr: input.motion.as_raw(), state: native_state(input.motion_state) },
+            input.jitter,
+            input.motion_scale,
+            input.render_size,
+            input.reset,
+            input.camera,
+        );
         return None;
     }
     let api = api()?;
@@ -998,6 +1016,32 @@ fn register_ui(api: &Api, state: &mut State, ui: Option<&ID3D12Resource>) -> boo
     }
     state.ui = ui.cloned();
     true
+}
+
+/// The D3D12 state of an input's FidelityFX read state ([`Inputs`]: the
+/// compute read 0x4, or the pixel-and-compute read 0xc, as the host put
+/// them), for Streamline, which takes native states.
+#[cfg(feature = "fg-dlssg")]
+fn native_state(ffx: u32) -> u32 {
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    const ALL_SHADER_RESOURCE: u32 = 0xc0;
+    if ffx == 0xc { ALL_SHADER_RESOURCE } else { NON_PIXEL_SHADER_RESOURCE }
+}
+
+#[cfg(all(test, feature = "fg-dlssg"))]
+mod native_state_tests {
+    #[test]
+    fn dlss_g_is_told_the_inputs_native_states() {
+        assert_eq!(super::native_state(0x4), 0x40, "compute read: non-pixel shader resource");
+        assert_eq!(super::native_state(0xc), 0xc0, "pixel and compute read: all shader resource");
+    }
+}
+
+/// Whether an upscaler's list must wait for the last presentation first:
+/// AMD's frame generator reuses its preparation buffers across presents.
+/// DLSS-G does not prepare on the title's lists (`streamline::frame_inputs`).
+pub(crate) fn waits_before_upscaling() -> bool {
+    requested() && !cfg!(feature = "fg-dlssg")
 }
 
 /// Whether the provider composes the interface (the panel, and the title's

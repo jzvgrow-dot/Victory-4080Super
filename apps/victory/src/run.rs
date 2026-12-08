@@ -82,10 +82,26 @@ fn fg_series_x() -> bool {
 /// with `served` serving: on Series S as before; on Series X only with
 /// [`fg_series_x`] and Streamline DLSS started with DLSS-G. `None`: armed;
 /// `Some(why)`: not, and why.
+///
+/// DLSS-G (`dlssg`, a `fg-dlssg` build) takes its inputs from the title's
+/// upscaling dispatch whichever of these serves it: Streamline DLSS started
+/// with DLSS-G, FSR on the host, or the title's own FidelityFX upscaler
+/// (observed, at the title's own resolution). NVIDIA DLSS through NGX hands
+/// it nothing. On Series X it still needs [`fg_series_x`].
 #[cfg(windows)]
-fn fg_unarmed(asked: bool, series_s: bool, allowed_on_x: bool, served: Upscaler) -> Option<&'static str> {
+fn fg_unarmed(asked: bool, series_s: bool, allowed_on_x: bool, served: Upscaler, dlssg: bool) -> Option<&'static str> {
     if !asked {
         return Some("not asked for (VICTORY_FRAMEGEN)");
+    }
+    if dlssg {
+        if !series_s && !allowed_on_x {
+            return Some("Series X without VICTORY_FG_SERIES_X=1");
+        }
+        return match served {
+            Upscaler::Streamline { fg: true } | Upscaler::Fsr | Upscaler::None => None,
+            Upscaler::Streamline { fg: false } => Some("Streamline DLSS started without DLSS-G"),
+            Upscaler::Ngx => Some("NVIDIA DLSS serves through NGX, which hands DLSS-G no inputs"),
+        };
     }
     if series_s {
         return None;
@@ -109,7 +125,7 @@ fn fg_unarmed(asked: bool, series_s: bool, allowed_on_x: bool, served: Upscaler)
 /// the frames we present, one per frame rendered, never a generated one.
 #[cfg(windows)]
 fn arm_framegen(asked: bool, series_s: bool, served: Upscaler) -> bool {
-    let why = fg_unarmed(asked, series_s, fg_series_x(), served);
+    let why = fg_unarmed(asked, series_s, fg_series_x(), served, cfg!(feature = "fg-dlssg"));
     if asked && why.is_some() {
         victory_hle::modules::fidelityfx::stop_framegen();
     }
@@ -144,12 +160,12 @@ fn host_upscaler(cfg: &victory_core::Config, preset: fsr_4k::FsrPreset, dlss: bo
         // Streamline DLSS first when its folder is configured; direct
         // NGX DLSS is the fallback, then FSR. Without the folder nothing
         // changes for existing users.
+        // Frame generation rides with SR in a `fg-dlssg` build when the run
+        // asks for it (the provider is armed at swap-chain time, not here).
+        // Only a configured folder starts Streamline DLSS SR: the build
+        // package's folder serves frame generation alone.
+        let fg = cfg!(feature = "fg-dlssg") && std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1");
         if let Some(dir) = cfg.streamline_dir.as_deref() {
-            // Frame generation rides with SR in a `fg-dlssg` build when
-            // the run asks for it; the provider is armed at swap-chain
-            // time, not here.
-            let fg = cfg!(feature = "fg-dlssg")
-                && std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1");
             match fidelityfx::use_streamline_sr(Some(dir), preset.dlss_quality(), fg) {
                 Ok(()) => {
                     // FSR stands by for a context whose Streamline feature fails.
@@ -346,6 +362,26 @@ pub fn run(
     }
     // Before any swap chain: frame generation armed by what serves.
     let framegen = arm_framegen(framegen, matches!(console, Console::SeriesS), served);
+    // DLSS-G loads from the Streamline folder: the configured one, else the
+    // build package's own. Without one it is not armed.
+    #[cfg(all(windows, feature = "fg-dlssg"))]
+    let framegen = framegen && {
+        use victory_hle::modules::fidelityfx;
+        match cfg.streamline_for_framegen() {
+            Some(dir) => {
+                tracing::info!(dir = %dir.display(), "frame generation: DLSS-G loads from this Streamline folder");
+                fidelityfx::use_streamline_dir(&dir);
+                true
+            }
+            None => {
+                tracing::warn!(
+                    "frame generation: no Streamline folder (the build package's streamline\\ folder, or VICTORY_STREAMLINE_DIR); DLSS-G stays off"
+                );
+                fidelityfx::stop_framegen();
+                false
+            }
+        }
+    };
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -964,19 +1000,33 @@ mod framegen_arming_tests {
     #[test]
     fn series_s_arms_as_before_whatever_serves() {
         for served in [Upscaler::None, Upscaler::Fsr, Upscaler::Ngx] {
-            assert_eq!(fg_unarmed(true, true, false, served), None);
+            assert_eq!(fg_unarmed(true, true, false, served, false), None);
         }
-        assert!(fg_unarmed(false, true, true, Upscaler::Ngx).is_some());
+        assert!(fg_unarmed(false, true, true, Upscaler::Ngx, false).is_some());
     }
 
     #[test]
     fn series_x_arms_only_with_the_switch_and_streamline_with_dlss_g() {
-        assert_eq!(fg_unarmed(true, false, true, Upscaler::Streamline { fg: true }), None);
-        assert!(fg_unarmed(true, false, false, Upscaler::Streamline { fg: true }).is_some(), "without the switch");
+        assert_eq!(fg_unarmed(true, false, true, Upscaler::Streamline { fg: true }, false), None);
+        assert!(fg_unarmed(true, false, false, Upscaler::Streamline { fg: true }, false).is_some(), "without the switch");
         for served in [Upscaler::Streamline { fg: false }, Upscaler::Ngx, Upscaler::Fsr, Upscaler::None] {
-            assert!(fg_unarmed(true, false, true, served).is_some(), "{served:?}");
+            assert!(fg_unarmed(true, false, true, served, false).is_some(), "{served:?}");
         }
-        assert!(fg_unarmed(false, false, true, Upscaler::Streamline { fg: true }).is_some(), "not asked for");
+        assert!(fg_unarmed(false, false, true, Upscaler::Streamline { fg: true }, false).is_some(), "not asked for");
+    }
+
+    #[test]
+    fn dlss_g_arms_on_whatever_hands_it_the_titles_inputs() {
+        for series_s in [true, false] {
+            for served in [Upscaler::Streamline { fg: true }, Upscaler::Fsr, Upscaler::None] {
+                assert_eq!(fg_unarmed(true, series_s, true, served, true), None, "{served:?}");
+            }
+            for served in [Upscaler::Ngx, Upscaler::Streamline { fg: false }] {
+                assert!(fg_unarmed(true, series_s, true, served, true).is_some(), "{served:?}");
+            }
+        }
+        assert!(fg_unarmed(true, false, false, Upscaler::None, true).is_some(), "Series X still needs its switch");
+        assert!(fg_unarmed(false, true, true, Upscaler::None, true).is_some(), "not asked for");
     }
 }
 

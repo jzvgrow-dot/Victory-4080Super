@@ -564,16 +564,22 @@ fn frame_limit_us(target: u32, shown: u32) -> u32 {
 /// yet. `None` without frame generation.
 #[cfg(feature = "fg-dlssg")]
 fn frame_token() -> Option<*mut c_void> {
+    frame_now().map(|(token, _)| token)
+}
+
+/// The token and index of the frame now ([`frame_token`]).
+#[cfg(feature = "fg-dlssg")]
+fn frame_now() -> Option<(*mut c_void, u32)> {
     if !fg_active() {
         return None;
     }
     let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(mark) = frame.as_ref() {
-        return Some(mark.token as *mut c_void);
+        return Some((mark.token as *mut c_void, mark.index));
     }
     let (token, index) = new_token(1)?;
     *frame = Some(FrameMark { token: token as usize, index });
-    Some(token)
+    Some((token, index))
 }
 
 /// A token for frame `index`.
@@ -919,8 +925,13 @@ struct SrState {
 #[derive(Clone, Copy)]
 struct LastDispatch {
     token: *mut c_void,
-    resources: [SrResource; 7],
+    /// The frame it was tagged for ([`frame_now`]): a present of another
+    /// frame (one without an upscaling dispatch) generates nothing.
+    frame: u32,
     render_size: [u32; 2],
+    /// The tagged depth, motion vectors and HUD-less colour's formats
+    /// ([`TaggedResources::formats`]), for the DLSS-G options.
+    formats: [u32; 3],
 }
 
 // SAFETY: the token and the resource pointers are opaque handles the
@@ -1275,22 +1286,7 @@ pub(crate) fn start_fg() -> Result<String, String> {
         }
     }
     let fg = fg_api().ok_or("Streamline frame-generation entry points unavailable")?;
-    // The frame limit for the presented target: the rendered rate is held
-    // at target / 2 (2x is all that is generated here, `clamp_frames`).
-    let limit = frame_limit_us(fg_target(), 2);
-    let options = ReflexOptions {
-        base: Base::new(REFLEX_OPTIONS_GUID, 1),
-        mode: REFLEX_MODE_LOW_LATENCY,
-        frame_limit_us: limit,
-        use_markers_to_optimize: false,
-        virtual_key: 0,
-        id_thread: 0,
-    };
-    // SAFETY: the options are complete; Reflex is loaded.
-    let result = unsafe { (fg.reflex_set_options)(&options) };
-    if result != RESULT_OK {
-        return Err(format!("slReflexSetOptions failed: {result}"));
-    }
+    let limit = set_reflex(fg, true)?;
     *FG.lock().unwrap_or_else(|e| e.into_inner()) = Some(FgState {
         options_set_for: None,
         frames_generated: 0,
@@ -1305,6 +1301,29 @@ pub(crate) fn start_fg() -> Result<String, String> {
             fg_target()
         ),
     })
+}
+
+/// Reflex low-latency, with the frame limit for the presented target while
+/// generating: the rendered rate is held at target / 2 (2x is all that is
+/// generated here, [`clamp_frames`]). Not generating (the menu's off), no
+/// limit: the rendered rate is the native one. The limit set, in us.
+#[cfg(feature = "fg-dlssg")]
+fn set_reflex(fg: &FgApi, generating: bool) -> Result<u32, String> {
+    let limit = if generating { frame_limit_us(fg_target(), 2) } else { 0 };
+    let options = ReflexOptions {
+        base: Base::new(REFLEX_OPTIONS_GUID, 1),
+        mode: REFLEX_MODE_LOW_LATENCY,
+        frame_limit_us: limit,
+        use_markers_to_optimize: false,
+        virtual_key: 0,
+        id_thread: 0,
+    };
+    // SAFETY: the options are complete; Reflex is loaded.
+    let result = unsafe { (fg.reflex_set_options)(&options) };
+    if result != RESULT_OK {
+        return Err(format!("slReflexSetOptions failed: {result}"));
+    }
+    Ok(limit)
 }
 
 /// Stop Streamline frame generation: drop the FG state. `slShutdown`
@@ -1339,10 +1358,11 @@ pub fn shutdown_fg() {}
 /// options with the mode off and presents plain until on is asked
 /// again.
 ///
-/// Order per the DLSS-G guide: pace with `slReflexSleep`, tag the
-/// last dispatch's resources, mark PresentStart, Present, mark
-/// PresentEnd, then read the DLSS-G state for the status and the
-/// generated-frame count. Any step failing falls back to a plain
+/// Order per the DLSS-G guide: the frame's inputs were tagged on its
+/// upscaling dispatch's list; mark the submission's end and PresentStart,
+/// Present, mark PresentEnd, read the DLSS-G state for the status and
+/// the generated-frame count, then start the next frame (`slReflexSleep`
+/// paces there). Any step failing falls back to a plain
 /// Present for that frame; a failed `slDLSSGSetOptions` disables FG
 /// for the run. `slReflexSleep` failing is best-effort pacing and
 /// never blocks the present. The FG state is locked only for short
@@ -1355,15 +1375,26 @@ pub(crate) fn present_fg(
     _token: Option<u64>,
     allow_generation: bool,
 ) -> HRESULT {
+    let status = present_frame(swap_chain, allow_generation);
+    // Every present ends the frame, generated or plain, so the next one
+    // starts with its own token, paced (`next_frame`).
+    if fg_active()
+        && let Some(fg_api) = fg_api()
+    {
+        next_frame(fg_api);
+    }
+    status
+}
+
+/// [`present_fg`]'s present of the frame now.
+#[cfg(feature = "fg-dlssg")]
+fn present_frame(swap_chain: &IDXGISwapChain3, allow_generation: bool) -> HRESULT {
     // SAFETY: the caller holds the presenter and has submitted the back
     // buffer; this is the same call the direct path makes.
     let plain = || unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
     if !allow_generation || !fg_active() {
         return plain();
     }
-    let Some(api) = api() else {
-        return plain();
-    };
     let Some(fg_api) = fg_api() else {
         return plain();
     };
@@ -1386,19 +1417,20 @@ pub(crate) fn present_fg(
         return plain();
     };
     let color_size = [desc.BufferDesc.Width, desc.BufferDesc.Height];
-    let tagged = match build_tags(&last.resources) {
-        Ok(tagged) => tagged,
-        Err(reason) => {
-            let mut fg = FG.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(fg) = fg.as_mut()
-                && !fg.tag_failure_logged
-            {
-                fg.tag_failure_logged = true;
-                tracing::warn!(%reason, "Streamline FG: tagging failed; presenting plain");
-            }
-            return plain();
+    // The frame's inputs were tagged on its upscaling dispatch's list, with
+    // its token ([`evaluate_sr`], [`frame_inputs`]): nothing is tagged here.
+    // A frame without that dispatch (a load screen, a menu the title does
+    // not upscale) has no inputs, and goes out plain.
+    if frame_now().map(|(_, frame)| frame) != Some(last.frame) {
+        let mut fg = FG.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(fg) = fg.as_mut()
+            && !fg.tag_failure_logged
+        {
+            fg.tag_failure_logged = true;
+            tracing::info!("Streamline FG: a frame without an upscaling dispatch is presented plain");
         }
-    };
+        return plain();
+    }
     // The menu's word for this present: on (2x) or off, changed while
     // the title runs. The options are set again when it (or the sizes)
     // changes, with the mode it asks for.
@@ -1449,9 +1481,9 @@ pub(crate) fn present_fg(
             color_width: color_size[0],
             color_height: color_size[1],
             color_buffer_format: desc.BufferDesc.Format.0 as u32,
-            mvec_buffer_format: tagged.resources[2].native_format,
-            depth_buffer_format: tagged.resources[1].native_format,
-            hud_less_buffer_format: tagged.resources[0].native_format,
+            mvec_buffer_format: last.formats[1],
+            depth_buffer_format: last.formats[0],
+            hud_less_buffer_format: last.formats[2],
             ui_buffer_format: 0,
             on_error_callback: null(),
             b_reserved15: BOOLEAN_INVALID,
@@ -1474,6 +1506,11 @@ pub(crate) fn present_fg(
         {
             fg.options_set_for = Some((color_size, last.render_size, mode));
         }
+        // The frame limit only holds while generating: off, the rendered
+        // rate is the native one, unheld.
+        if let Err(reason) = set_reflex(fg_api, mode == DLSSG_MODE_ON) {
+            tracing::warn!(%reason, "Streamline FG: the Reflex frame limit was not changed");
+        }
         if mode == DLSSG_MODE_ON {
             tracing::info!(
                 "Streamline FG: DLSS-G on, generating {frames} frame(s) per real frame (device max {max})"
@@ -1487,20 +1524,6 @@ pub(crate) fn present_fg(
     }
     // (Reflex paces at the start of each frame, [`next_frame`], not here
     // before the present, where a wait would only add latency.)
-    // SAFETY: the tags describe the dispatch's own resources, alive
-    // for the present; the token and viewport match the constants.
-    let result = unsafe {
-        (api.set_tag_for_frame)(
-            last.token,
-            &viewport,
-            tagged.tags.as_ptr(),
-            tagged.tags.len() as u32,
-            null_mut(),
-        )
-    };
-    if result != RESULT_OK {
-        return plain();
-    }
     // The frame's submission, then its present, all with its token (a
     // frame whose submissions the lane never marked is marked here first,
     // so the sequence stays whole).
@@ -1546,8 +1569,107 @@ pub(crate) fn present_fg(
             tracing::warn!("Streamline FG: DLSS-G reports Reflex not detected at runtime");
         }
     }
-    next_frame(fg_api);
     status
+}
+
+/// A frame's constants from the title's upscaling dispatch. The matrices
+/// are identity — see the module doc. The vectors come from the dispatch's
+/// 4-float camera (position in the first three); the rest is unknown and
+/// marked so.
+fn constants_of(jitter: [f32; 2], motion_scale: [f32; 2], reset: bool, camera: [f32; 4]) -> Constants {
+    Constants {
+        base: Base::new(CONSTANTS_GUID, 2),
+        camera_view_to_clip: IDENTITY_MATRIX,
+        clip_to_camera_view: IDENTITY_MATRIX,
+        clip_to_lens_clip: IDENTITY_MATRIX,
+        clip_to_prev_clip: IDENTITY_MATRIX,
+        prev_clip_to_clip: IDENTITY_MATRIX,
+        jitter_offset: jitter,
+        mvec_scale: motion_scale,
+        camera_pinhole_offset: [0.0, 0.0],
+        camera_pos: [camera[0], camera[1], camera[2]],
+        camera_up: [0.0, 1.0, 0.0],
+        camera_right: [1.0, 0.0, 0.0],
+        camera_fwd: [0.0, 0.0, 1.0],
+        camera_near: INVALID_FLOAT,
+        camera_far: INVALID_FLOAT,
+        camera_fov: INVALID_FLOAT,
+        camera_aspect_ratio: INVALID_FLOAT,
+        motion_vectors_invalid_value: INVALID_FLOAT,
+        depth_inverted: BOOLEAN_INVALID,
+        camera_motion_included: BOOLEAN_INVALID,
+        motion_vectors_3d: BOOLEAN_INVALID,
+        reset: if reset { BOOLEAN_TRUE } else { BOOLEAN_FALSE },
+        orthographic_projection: BOOLEAN_FALSE,
+        motion_vectors_dilated: BOOLEAN_FALSE,
+        motion_vectors_jittered: BOOLEAN_FALSE,
+        min_relative_linear_depth_object_separation: 40.0,
+    }
+}
+
+/// DLSS-G's inputs from the title's upscaling dispatch when Streamline
+/// DLSS SR does not serve it: FSR on the host, or the title's own
+/// FidelityFX upscaler observed (`victory-hle` `record_framegen`, through
+/// `framegen::prepare`). Frame generation then needs no DLSS SR, and runs
+/// on the title's own rendering at the title's own resolution. The frame's
+/// constants are set with its token ([`frame_token`]); depth and motion
+/// vectors are kept for the present's tags ([`present_fg`]). With
+/// Streamline SR serving, its evaluation does this ([`evaluate_sr`]).
+#[cfg(feature = "fg-dlssg")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn frame_inputs(
+    list: *mut c_void,
+    depth: SrResource,
+    motion: SrResource,
+    jitter: [f32; 2],
+    motion_scale: [f32; 2],
+    render_size: [u32; 2],
+    reset: bool,
+    camera: [f32; 4],
+) {
+    if !fg_active() || active() || list.is_null() || depth.ptr.is_null() || motion.ptr.is_null() {
+        return;
+    }
+    let (Some(api), Some((token, frame))) = (api(), frame_now()) else {
+        return;
+    };
+    let viewport = ViewportHandle {
+        base: Base::new(VIEWPORT_GUID, 1),
+        value: 0,
+    };
+    let one_if_zero = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let constants = constants_of(jitter, motion_scale.map(one_if_zero), reset, camera);
+    // SAFETY: the constants are complete for this frame and viewport.
+    let result = unsafe { (api.set_constants)(&constants, token, &viewport) };
+    if result != RESULT_OK {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("Streamline FG: slSetConstants failed: {result}; this frame is presented plain"));
+        return;
+    }
+    let tagged = match build_fg_tags(depth, motion) {
+        Ok(tagged) => tagged,
+        Err(reason) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(%reason, "Streamline FG: tagging failed; frames are presented plain"));
+            return;
+        }
+    };
+    // SAFETY: the tags describe the dispatch's resources in their states
+    // on `list`, open for recording; Streamline copies them on it.
+    let result = unsafe {
+        (api.set_tag_for_frame)(token, &viewport, tagged.tags.as_ptr(), tagged.tags.len() as u32, list)
+    };
+    if result != RESULT_OK {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("Streamline FG: slSetTagForFrame failed: {result}; frames are presented plain"));
+        return;
+    }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!(?render_size, "Streamline FG: DLSS-G takes depth and motion vectors from the title's upscaling, without DLSS SR")
+    });
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(LastDispatch { token, frame, render_size, formats: tagged.formats });
 }
 
 /// Build a Streamline `Resource` for a title resource. The description
@@ -1700,41 +1822,7 @@ pub fn evaluate_sr(inputs: &SrInputs) -> Result<(), String> {
             token
         }
     };
-    // Constants from the dispatch. The matrices are identity — see the
-    // module doc. The vectors come from the dispatch's 4-float camera
-    // (position in the first three); the rest is unknown and marked so.
-    let constants = Constants {
-        base: Base::new(CONSTANTS_GUID, 2),
-        camera_view_to_clip: IDENTITY_MATRIX,
-        clip_to_camera_view: IDENTITY_MATRIX,
-        clip_to_lens_clip: IDENTITY_MATRIX,
-        clip_to_prev_clip: IDENTITY_MATRIX,
-        prev_clip_to_clip: IDENTITY_MATRIX,
-        jitter_offset: inputs.jitter,
-        mvec_scale: inputs.motion_scale,
-        camera_pinhole_offset: [0.0, 0.0],
-        camera_pos: [inputs.camera[0], inputs.camera[1], inputs.camera[2]],
-        camera_up: [0.0, 1.0, 0.0],
-        camera_right: [1.0, 0.0, 0.0],
-        camera_fwd: [0.0, 0.0, 1.0],
-        camera_near: INVALID_FLOAT,
-        camera_far: INVALID_FLOAT,
-        camera_fov: INVALID_FLOAT,
-        camera_aspect_ratio: INVALID_FLOAT,
-        motion_vectors_invalid_value: INVALID_FLOAT,
-        depth_inverted: BOOLEAN_INVALID,
-        camera_motion_included: BOOLEAN_INVALID,
-        motion_vectors_3d: BOOLEAN_INVALID,
-        reset: if inputs.reset {
-            BOOLEAN_TRUE
-        } else {
-            BOOLEAN_FALSE
-        },
-        orthographic_projection: BOOLEAN_FALSE,
-        motion_vectors_dilated: BOOLEAN_FALSE,
-        motion_vectors_jittered: BOOLEAN_FALSE,
-        min_relative_linear_depth_object_separation: 40.0,
-    };
+    let constants = constants_of(inputs.jitter, inputs.motion_scale, inputs.reset, inputs.camera);
     // SAFETY: the constants are complete for this frame and viewport.
     let result = unsafe { (api.set_constants)(&constants, token, &viewport) };
     if result != RESULT_OK {
@@ -1767,18 +1855,20 @@ pub fn evaluate_sr(inputs: &SrInputs) -> Result<(), String> {
     if result != RESULT_OK {
         return Err(format!("slEvaluateFeature(DLSS) failed: {result}"));
     }
-    // The dispatch-to-present handoff for frame generation: the token
-    // carries this frame's index, and the resources are the ones the
-    // present-time tags must point at. Step 6 reads it in `present_fg`.
+    // The dispatch-to-present handoff for frame generation: the frame's
+    // token, its tags already set on this list (no present-time tags: a
+    // volatile tag needs the list it is valid on), and their formats for
+    // the DLSS-G options. Step 6 reads it in `present_fg`.
     // Only a `fg-dlssg` build keeps it — other builds never present
     // through Streamline.
     #[cfg(feature = "fg-dlssg")]
     {
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastDispatch {
-            token,
-            resources: inputs.resources,
-            render_size: inputs.render_size,
-        });
+        if let Some((now, frame)) = frame_now()
+            && now == token
+        {
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(LastDispatch { token, frame, render_size: inputs.render_size, formats: tagged.formats });
+        }
     }
     Ok(())
 }
@@ -1791,14 +1881,26 @@ pub fn evaluate_sr(inputs: &SrInputs) -> Result<(), String> {
 /// raw pointers into them, and moving the box never moves the heap
 /// array, so the pointers stay valid for the struct's lifetime.
 struct TaggedResources {
-    // Owns the heap array the tags point into. Read by `present_fg`
-    // for the tagged resources' formats; its job is keeping the memory
-    // alive for the tags' lifetime. Only the fg-dlssg build has a
-    // `present_fg`, so the field is unread — and the allow is too —
-    // in every other build.
+    // Owns the heap array the tags point into; never read, only kept
+    // alive for the tags' lifetime (the formats are copied out first).
+    #[allow(dead_code)]
+    resources: Box<[Resource]>,
+    tags: Vec<ResourceTag>,
+    /// The tagged depth, motion vectors and HUD-less colour's formats, for
+    /// the DLSS-G options; 0 where nothing is tagged.
     #[cfg_attr(not(feature = "fg-dlssg"), allow(dead_code))]
-    resources: Box<[Resource; 7]>,
-    tags: [ResourceTag; 5],
+    formats: [u32; 3],
+}
+
+/// Depth's lifecycle in the DLSS tags: held until the present for DLSS SR
+/// alone; volatile with frame generation, which reads it at the present,
+/// when its state is not the one tagged on the dispatch's list.
+fn depth_lifecycle() -> u32 {
+    #[cfg(feature = "fg-dlssg")]
+    if fg_active() {
+        return LIFECYCLE_ONLY_VALID_NOW;
+    }
+    LIFECYCLE_VALID_UNTIL_PRESENT
 }
 
 fn build_tags(src: &[SrResource; 7]) -> Result<TaggedResources, String> {
@@ -1806,8 +1908,8 @@ fn build_tags(src: &[SrResource; 7]) -> Result<TaggedResources, String> {
     for (i, slot) in built.iter_mut().enumerate() {
         *slot = Some(to_resource(src[i].ptr, src[i].state)?);
     }
-    let resources = Box::new(built.map(|r| r.unwrap()));
-    let tags = [
+    let resources: Box<[Resource]> = Box::new(built.map(|r| r.unwrap()));
+    let tags = vec![
         ResourceTag {
             base: Base::new(RESOURCE_TAG_GUID, 1),
             resource: &resources[0] as *const Resource as *mut Resource,
@@ -1826,7 +1928,7 @@ fn build_tags(src: &[SrResource; 7]) -> Result<TaggedResources, String> {
             base: Base::new(RESOURCE_TAG_GUID, 1),
             resource: &resources[1] as *const Resource as *mut Resource,
             buffer_type: BUFFER_DEPTH,
-            lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+            lifecycle: depth_lifecycle(),
             extent: Extent::default(),
         },
         ResourceTag {
@@ -1849,7 +1951,27 @@ fn build_tags(src: &[SrResource; 7]) -> Result<TaggedResources, String> {
             },
         },
     ];
-    Ok(TaggedResources { resources, tags })
+    let formats = [resources[1].native_format, resources[2].native_format, resources[0].native_format];
+    Ok(TaggedResources { resources, tags, formats })
+}
+
+/// DLSS-G's own tags when no DLSS SR evaluation tagged the frame
+/// ([`frame_inputs`]): depth and motion vectors, the two it requires, both
+/// volatile — tagged on the dispatch's list in their states there, and
+/// copied by Streamline, since their states at the present are not known.
+#[cfg(feature = "fg-dlssg")]
+fn build_fg_tags(depth: SrResource, motion: SrResource) -> Result<TaggedResources, String> {
+    let resources: Box<[Resource]> = Box::new([to_resource(depth.ptr, depth.state)?, to_resource(motion.ptr, motion.state)?]);
+    let tag = |i: usize, buffer_type: u32| ResourceTag {
+        base: Base::new(RESOURCE_TAG_GUID, 1),
+        resource: &resources[i] as *const Resource as *mut Resource,
+        buffer_type,
+        lifecycle: LIFECYCLE_ONLY_VALID_NOW,
+        extent: Extent::default(),
+    };
+    let tags = vec![tag(0, BUFFER_DEPTH), tag(1, BUFFER_MOTION_VECTORS)];
+    let formats = [resources[0].native_format, resources[1].native_format, 0];
+    Ok(TaggedResources { resources, tags, formats })
 }
 
 #[cfg(test)]
