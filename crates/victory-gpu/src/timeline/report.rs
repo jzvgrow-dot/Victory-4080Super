@@ -892,6 +892,8 @@ mod tests {
         use std::sync::{Arc, Condvar, Mutex};
         hooks::wrap_own();
         record::make_room();
+        record::include_thread();
+        record::scope_to_included();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let lock = Arc::new(Mutex::new(()));
         record::begin();
@@ -900,6 +902,7 @@ mod tests {
         let worker = {
             let (gate, lock) = (gate.clone(), lock.clone());
             std::thread::spawn(move || {
+                record::include_thread();
                 let held = lock.lock().unwrap();
                 let working = span("the work of a test");
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -925,13 +928,20 @@ mod tests {
         let other = worker.join().unwrap();
         // A contended lock.
         let held = lock.lock().unwrap();
+        let about = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let second = {
             let lock = lock.clone();
+            let about = about.clone();
             std::thread::spawn(move || {
+                record::include_thread();
+                about.store(true, std::sync::atomic::Ordering::SeqCst);
                 drop(lock.lock().unwrap());
                 record::thread()
             })
         };
+        while !about.load(std::sync::atomic::Ordering::SeqCst) {
+            std::hint::spin_loop();
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
         drop(held);
         let second = second.join().unwrap();

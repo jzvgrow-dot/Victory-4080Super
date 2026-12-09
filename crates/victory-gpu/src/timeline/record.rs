@@ -64,6 +64,33 @@ const STACKS: usize = 1 << 16;
 /// Return addresses of a stack.
 pub(super) const DEPTH: usize = 14;
 
+/// Threads a test-scoped recording keeps (0: none). Armed only by a test;
+/// production never arms it, so runtime recording is unchanged.
+static INCLUDE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static SCOPED: AtomicBool = AtomicBool::new(false);
+
+/// This thread is kept by a test-scoped recording.
+pub(super) fn include_thread() {
+    let id = thread();
+    for place in &INCLUDE {
+        match place.load(Ordering::Relaxed) {
+            there if there == id => return,
+            0 if place.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed).is_ok() => return,
+            _ => {}
+        }
+    }
+}
+
+/// Recording keeps only the included threads until [`end`].
+pub(super) fn scope_to_included() {
+    SCOPED.store(true, Ordering::SeqCst);
+}
+
+/// Whether `id` is kept under the current scope (all are, unscoped).
+fn kept_thread(id: u32) -> bool {
+    !SCOPED.load(Ordering::Relaxed) || INCLUDE.iter().any(|p| p.load(Ordering::Relaxed) == id)
+}
+
 static ON: AtomicBool = AtomicBool::new(false);
 static SLOTS: AtomicPtr<Slot> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -117,6 +144,9 @@ pub(super) fn put(kind: Kind, name: &'static str, t: (u64, u64), a: u64, b: u64,
 
 /// Records an event of `thread`.
 fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: u64, b: u64, stack: u32) {
+    if !kept_thread(thread) {
+        return;
+    }
     let slots = SLOTS.load(Ordering::Acquire);
     if slots.is_null() {
         return;
@@ -138,6 +168,9 @@ fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: 
 
 /// The caller's stack: its place, plus one.
 fn stack() -> u32 {
+    if !kept_thread(thread()) {
+        return 0;
+    }
     let stacks = STACK.load(Ordering::Acquire);
     if stacks.is_null() {
         return 0;
@@ -607,6 +640,8 @@ pub(super) struct Data {
 /// Recording ends.
 pub(super) fn end() -> Data {
     ON.store(false, Ordering::SeqCst);
+    SCOPED.store(false, Ordering::SeqCst);
+    INCLUDE.iter().for_each(|t| t.store(0, Ordering::SeqCst));
     // Those about to write do.
     std::thread::sleep(std::time::Duration::from_millis(20));
     let taken = NEXT.load(Ordering::SeqCst);
