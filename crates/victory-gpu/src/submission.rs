@@ -52,7 +52,7 @@ fn cached_value(name: &'static str, default: u64) -> u64 {
 // ---------------------------------------------------------------------------
 // Counters
 
-static COUNTERS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+static COUNTERS: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
 
 pub(crate) mod counter {
     pub(crate) const MERGED_BATCHES: usize = 0;
@@ -79,10 +79,18 @@ pub(crate) mod counter {
     pub(crate) const PREP_PARALLEL: usize = 21;
     pub(crate) const SHARED_POOL_HITS: usize = 22;
     pub(crate) const AVX512_KERNELS: usize = 23;
+    pub(crate) const LIST_VIEWS_MAKES: usize = 24;
+    pub(crate) const LIST_VIEWS_HITS: usize = 25;
+    pub(crate) const LIST_VIEWS_RESETS: usize = 26;
+    pub(crate) const LIST_VIEWS_MAKE_US: usize = 27;
 }
 
 pub(crate) fn count(which: usize) {
     COUNTERS[which].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn count_by(which: usize, by: u64) {
+    COUNTERS[which].fetch_add(by, Ordering::Relaxed);
 }
 
 pub(crate) fn counted(which: usize) -> u64 {

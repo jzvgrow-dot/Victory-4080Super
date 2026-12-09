@@ -11673,6 +11673,15 @@ impl Meter {
             crate::descriptor::sync_line(frames);
             late_line(frames);
             crate::queue::behind_line(frames);
+            {
+                let makes = crate::submission::counted(crate::submission::counter::LIST_VIEWS_MAKES);
+                if makes > 0 {
+                    let hits = crate::submission::counted(crate::submission::counter::LIST_VIEWS_HITS);
+                    let resets = crate::submission::counted(crate::submission::counter::LIST_VIEWS_RESETS);
+                    let make_us = crate::submission::counted(crate::submission::counter::LIST_VIEWS_MAKE_US);
+                    tracing::info!("list views since the run began: {makes} made in {make_us} us in all, {hits} hits, {resets} recording resets (Brief 118 measurement)");
+                }
+            }
             card_clock_line(frames, ms);
             upq::line(frames);
             rec::line(frames);

@@ -3660,9 +3660,11 @@ impl HostHeap {
                 views.recording = recording;
                 views.made.clear();
                 views.kept_slots.clear();
+                crate::submission::count(crate::submission::counter::LIST_VIEWS_RESETS);
             }
             let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
+                let make_started = std::time::Instant::now();
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
@@ -3680,6 +3682,10 @@ impl HostHeap {
                     tabled: None,
                 };
                 views.made.insert(words, ListView { view, at, twin, stride_word, address, kept, listed });
+                crate::submission::count(crate::submission::counter::LIST_VIEWS_MAKES);
+                crate::submission::count_by(crate::submission::counter::LIST_VIEWS_MAKE_US, make_started.elapsed().as_micros() as u64);
+            } else {
+                crate::submission::count(crate::submission::counter::LIST_VIEWS_HITS);
             }
             let made = &views.made[&words];
             self.copy_from(index, views.slot(made.at));
