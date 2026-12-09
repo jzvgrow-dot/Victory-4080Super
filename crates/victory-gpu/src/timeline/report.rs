@@ -887,6 +887,7 @@ mod tests {
     /// them, and the chain leads to the thread that worked.
     #[test]
     fn real_waits_are_recorded_with_who_ended_them() {
+        let _serial = crate::test_serial::turn();
         use super::super::{hooks, record, span};
         use std::sync::{Arc, Condvar, Mutex};
         hooks::wrap_own();

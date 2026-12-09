@@ -190,6 +190,7 @@ fn readback_bytes(shadow: &Arc<Shadow>, from: u64, len: usize) -> Vec<u8> {
 
 #[test]
 fn unrelated_loose_lookups_and_parallel_allocations_proceed_while_a_window_is_pending() {
+    let _serial = crate::test_serial::turn();
     if host().is_none() || crate::port::on() || crate::inplace::level() >= 1 {
         return;
     }
@@ -270,6 +271,7 @@ fn unrelated_loose_lookups_and_parallel_allocations_proceed_while_a_window_is_pe
 
 #[test]
 fn loose_reselects_concurrent_wider_tail_or_holder_and_gpu_readback_sees_live_bytes() {
+    let _serial = crate::test_serial::turn();
     if host().is_none() || crate::port::on() || crate::inplace::level() >= 1 {
         return;
     }
@@ -370,6 +372,7 @@ fn loose_reselects_concurrent_wider_tail_or_holder_and_gpu_readback_sees_live_by
 
 #[test]
 fn loose_allocation_failure_leaves_window_open_to_retry() {
+    let _serial = crate::test_serial::turn();
     if host().is_none() || crate::port::on() || crate::inplace::level() >= 1 {
         return;
     }
@@ -382,6 +385,7 @@ fn loose_allocation_failure_leaves_window_open_to_retry() {
 
 #[test]
 fn exact_lookups_and_parallel_allocations_proceed_while_pending_with_gpu_readback() {
+    let _serial = crate::test_serial::turn();
     if host().is_none() {
         return;
     }
@@ -471,6 +475,7 @@ fn exact_lookups_and_parallel_allocations_proceed_while_pending_with_gpu_readbac
 
 #[test]
 fn exact_eviction_keeps_held_entries_and_uses_publish_time_tick() {
+    let _serial = crate::test_serial::turn();
     if host().is_none() {
         return;
     }

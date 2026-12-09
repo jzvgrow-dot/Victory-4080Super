@@ -233,3 +233,21 @@ pub use watch::{
 pub fn texture_bytes_landed(at: usize, len: usize) {
     descriptor::host::landed(at, len);
 }
+
+/// Tests that drive process-global state other tests share take turns on
+/// this lock: the shadow tests move the shared `EXACT`/`LOOSE` tables and
+/// their tick, and the timeline report test records through the shared
+/// recorder, so a parallel test cannot move that state under one that is
+/// mid-assertion. A poisoned lock only means a holder already failed; the
+/// next test still needs its turn.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod test_serial {
+    use std::sync::{Mutex, MutexGuard};
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn turn() -> MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
