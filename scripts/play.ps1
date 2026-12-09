@@ -20,6 +20,9 @@
 #               7900xtx, 4070, 4070tisuper, 4090, 3060 or laptop
 #               (3060: a six-core NVIDIA desktop with 16 GB of RAM and a 12 GB card, docs/rtx3060-16gb.md;
 #               laptop: an NVIDIA PC with 16 GB of RAM and a 6-8 GB card, docs/laptop-16gb.md)
+# -Family       performance switches still off by default, a family at a time for a play run
+#               judged in play (Brief 122): submission, barriers, copy, guard; several build up a
+#               ladder (-Family submission,copy). The start names each switch it turns on.
 # -More         other settings: -More @{VICTORY_PANEL='1'} or -More @{VICTORY_AMBIENT='1.0'}
 # On a smaller NVIDIA PC, compare the same Series S scene after a fresh start
 # with one override at a time, e.g. -More @{VICTORY_LAND_THREADS='3'} for
@@ -45,6 +48,7 @@ param(
     [ValidateRange(0.0, 1000.0)][double]$FrameIntervalMs,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [ValidateSet('auto', '7900xtx', '4070', '4070tisuper', '4090', '3060', 'laptop')][string]$Machine = 'auto',
+    [ValidateSet('submission', 'barriers', 'copy', 'guard')][string[]]$Family = @(),
     [hashtable]$More = @{}
 )
 $preload = $Preload -or $env:VICTORY_PRELOAD -eq '1'
@@ -302,6 +306,54 @@ foreach ($k in $menu.Keys) {
     if ($k -like 'VICTORY_MENU_*') { continue }
     if ($menu[$k] -eq '') { $settings.Remove($k) } else { $settings[$k] = $menu[$k] }
 }
+# The performance switches the absorption lanes left off by default, by
+# family (Brief 122): only ones a call site consults, none of the hard
+# exclusions, nothing that cuts the picture (VRS), adds memory or BAR
+# placement, or skips a safety clamp. A family a run turns on owns what the
+# run does differently; one that destabilises comes back off.
+$families = [ordered]@{
+    # Brief 81, the submission lane. VICTORY_KEYED_FLIGHT and
+    # VICTORY_TABLE_NAMED_ONLY touch the first binds of new pipelines.
+    submission = @{
+        VICTORY_FILLS_PLAIN = '1'; VICTORY_FRONT_FAST = '1'; VICTORY_SLOTS_BITMAP = '1'
+        VICTORY_RELEASE_THREAD = '1'; VICTORY_SWEEP_FREE_ASIDE = '1'; VICTORY_HOT_SWEEP_ASIDE = '1'
+        VICTORY_HEAP_WORKER = '1'; VICTORY_KEYED_FLIGHT = '1'; VICTORY_TABLE_MEMO = '1'
+        VICTORY_TABLE_NAMED_ONLY = '1'; VICTORY_LIST_HOLD = '1'; VICTORY_TABLE_WRITES = '1'
+        VICTORY_TRANSLATION_PRIORITY = '1'; VICTORY_INDIRECT_GATHER = '1'
+    }
+    # Brief 81's barrier pieces, apart: a hazard here shows as corruption.
+    barriers = @{
+        VICTORY_PRECISE_BARRIERS = '1'; VICTORY_BARRIER_MERGE = '1'; VICTORY_NATIVE_BARRIERS = 'targeted'
+        VICTORY_CLAMP_SCOPED = '1'
+    }
+    # Brief 80, copy-back and the copies' preparation.
+    copy = @{
+        VICTORY_UNWATCHED_DIFF = '1'; VICTORY_COPY_DIFF = '1'; VICTORY_MASKED_PATCH = '1'
+        VICTORY_RECYCLE_READBACK = '1'; VICTORY_RELAY_EACH = '1'; VICTORY_LATE_LAND = '1'
+        VICTORY_FETCH_GUARD = '1'; VICTORY_COPIES_FROM_PLACE = '1'; VICTORY_WRITTEN_BUFFERS = '1'
+        VICTORY_TEXTURE_DUE_SCOPED = '1'; VICTORY_TEXBACK_CARD_DIRECT = '1'; VICTORY_BACK_OWN_VIEW = '1'
+        VICTORY_RECOMP_READBACK = '1'; VICTORY_DETILE_POOLED_STAGING = '1'; VICTORY_NEAR = '1'
+    }
+    # Brief 82, the journal, the guards and the asking. Not
+    # VICTORY_PORT_JOURNAL: it waits for its own A/B (Brief 120's question).
+    guard = @{
+        VICTORY_PORT_GUARD = '1'; VICTORY_ASK_OUTSIDE = '1'; VICTORY_NOTE_SKIP = '1'; VICTORY_NULL_COPY = '1'
+        VICTORY_WAIT_SHARE = '1'; VICTORY_GUARD_BATCH = '1'; VICTORY_PAGE_MAP_ASIDE = '1'; VICTORY_BEFORE_FINE = '1'
+        VICTORY_MAP_HELD = '1'; VICTORY_BURY_ASIDE = '1'; VICTORY_LAND_ASIDE = '1'; VICTORY_JOURNAL_SPLIT = '1'
+        VICTORY_OWN_PART_NOTES = '1'; VICTORY_VALUE_WAITS = '1'; VICTORY_CLEAN_BLOCKS = '1'
+        VICTORY_HEAP_SYNC_CUT = '1'; VICTORY_FAULT_UNLOCKED = '1'; VICTORY_CHANGED_RUNS = '1'
+        VICTORY_XMEM_WATCH_FILTER = '1'; VICTORY_TEXTURE_BACKOFF = '1'; VICTORY_DIRECT_CACHE = '1'
+        VICTORY_ASK_FIRST = '1'; VICTORY_SWEEP_NO_SETTLE = '1'; VICTORY_QUEUE_MARKS = '1'
+        VICTORY_MAP_LOCK_FINE = '1'; VICTORY_LAZY_PLACEHOLDER_SPLIT = '1'; VICTORY_BATCHED_PAGE_MAPPINGS = '1'
+        VICTORY_GUARD_SHARDING = '1'; VICTORY_WATCH_VIEW_SKIP = '1'; VICTORY_TITLE_SPANS = '1'
+        VICTORY_TEXTURE_TURNS = '1'; VICTORY_ASK_FAST = '1'; VICTORY_GROUP_WAITS = 'named'
+    }
+}
+foreach ($f in $Family) {
+    $on = $families[$f]
+    foreach ($k in $on.Keys) { $settings[$k] = $on[$k] }
+    Write-Host ("Family {0} on: {1}" -f $f, (($on.Keys | Sort-Object | ForEach-Object { "$_=$($on[$_])" }) -join ' '))
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 # What this start runs with, for the F1 menu: its own choices as they stand
 # now, the settings file, and how to start this script again.
@@ -312,7 +364,7 @@ $settings.VICTORY_MENU_FRAMEGEN = $fgWanted
 $settings.VICTORY_MENU_FPS = if ($fpsWanted -gt 0) { [string]$fpsWanted } else { '1000' }
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.VICTORY_MENU_ARGS = "-Exe '$Exe' -Console $Console -Build $Build -Machine $machineWanted"
+$settings.VICTORY_MENU_ARGS = "-Exe '$Exe' -Console $Console -Build $Build -Machine $machineWanted$(if ($Family) { ' -Family ' + ($Family -join ',') })"
 
 $profile = if ($autoNvidia) { 'automatic NVIDIA profile' } else { $Machine }
 Write-Host "Settings for the $profile$(if ($Safe) { ', safe' })$(if ($RayTracing) { ', with ray tracing' })."
