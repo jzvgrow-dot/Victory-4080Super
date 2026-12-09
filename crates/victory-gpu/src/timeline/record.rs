@@ -70,6 +70,7 @@ static INCLUDE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static SCOPED: AtomicBool = AtomicBool::new(false);
 
 /// This thread is kept by a test-scoped recording.
+#[cfg(test)]
 pub(super) fn include_thread() {
     let id = thread();
     for place in &INCLUDE {
@@ -82,6 +83,7 @@ pub(super) fn include_thread() {
 }
 
 /// Recording keeps only the included threads until [`end`].
+#[cfg(test)]
 pub(super) fn scope_to_included() {
     SCOPED.store(true, Ordering::SeqCst);
 }
