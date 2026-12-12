@@ -1,3 +1,9 @@
+# DEPRECATED — this fork is closed
+
+**Development has moved to [Victory-Hyperbuild](https://github.com/jzvgrow-dot/Victory-Hyperbuild).** This repository is kept for history only; no further development happens here. The final entry in this fork's RESULTS.md is the Brief 118 epoch-cache re-measure closeout (Dec 12, 2026).
+
+---
+
 # Victory-4080Super
 
 A fork of [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) aiming to be the one repo for both AMD and NVIDIA cards — developed and measured on an RTX 4080 Super (Ryzen 9 9950X, 32 GB DDR5), targeting a stable 30 FPS on that rig. The AMD side is a carry and compatibility aim: there is no AMD hardware in the test rig, and no AMD performance is claimed anywhere in this README — every number below was measured on the NVIDIA machine.
