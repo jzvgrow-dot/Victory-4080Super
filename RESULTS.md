@@ -561,3 +561,20 @@ Jake-session launch of D:\Victory-4080Super\target\diag\victory.exe against the 
 
 ## Run — D1a′ patched-counter launch (Nov 30, ~00:15 MST)
 Queue launch, D1a manifest on the patched gate build (D:\Victory-4080Super\target\diag\victory.exe, 26,223,616 bytes, HEAD ae9f9540 lineage, gate green): BVH_BUILDER=1, BVH_QUARANTINE=sizes, RT_RESOLVE=0, ACTIVATE_RAYS=0, BVH_TRACE=1, SLOT_CENSUS=1, PORT_JOURNAL off, game from NVMe via -Exe. Verified in preload: victory.exe PID 44604, Console session 1, ~5.8 GB, gamerund1ap.log growing (4,416 bytes at 00:16 MST). No readout is claimed in this entry: as of the 01:52 MST tick the desktop held multiple victory.exe sessions the queue did not launch (mixed C:/D: exes, G: game path), so the queue stood off per desktop etiquette and the D1a′ late-copy verdict remains uncaptured. Drafted at closeout per the standing rule; push with the next approved landing batch.
+---
+
+## Epoch-cache re-measure — 2026-12-12 (FINAL entry for this fork)
+
+Run: main 52644a58, EXE 21,194,240 bytes, launched 10:17 MST, account picker cleared ~10:30 MST. Snapshot gamerun-b118-epoch-snap.log, 46,206,788 bytes; settled stats computed over in-world windows ending 18:43:42Z (242 host fps samples, 1,209 ListViews counter samples).
+
+**Verdict: PARTIAL SUCCESS.** The epoch cache's reset/invalidation half worked; the make half did not, and settled fps did not measurably move.
+
+- Recording resets/frame: ~4.9–5.0, vs 76 baseline (Brief 118 measurement, Dec 8) — down ~94%.
+- Makes/frame: ~17,208–17,540 across 30 s / 60 s / 120 s windows, vs 23,965 baseline — down ~27%.
+- Cache hits: ~41,123–41,797/frame — the epoch cache is active and serving.
+- Per-make cost rose: ~4.15–4.19 µs/make vs 2.75 µs baseline, so total make work is flat: ~71.6–72.8 ms/frame vs 65.83 ms/frame baseline.
+- Settled fps (last 60 host samples): mean 6.40, min 5.4, max 7.0 — vs baseline 6.1–7.3. NOT measurably up.
+
+Success criterion (makes near zero on steady frames + settled fps measurably up) was NOT met. Makes are not near zero on steady frames.
+
+This is the final RESULTS entry for Victory-4080Super. All further build work, results entries, and status documentation belong to the new fork, Victory-Hyperbuild.
