@@ -3656,17 +3656,42 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
-                views.recording = recording;
+            views.recording = recording;
+            // Brief 118: made views persist across recordings inside an
+            // 8-frame epoch - the measurement priced re-making them at
+            // 65.83 ms/frame over 76 resets/frame. A hit is re-validated
+            // against the live view table below, so a freed or replaced
+            // entry never serves its old view.
+            // (VICTORY_LIST_VIEWS_EPOCH=0: clear on every recording, as
+            // before.)
+            let epoch = if crate::submission::on_or("VICTORY_LIST_VIEWS_EPOCH", true) {
+                crate::frame::current() / 8
+            } else {
+                recording
+            };
+            if views.epoch != epoch {
+                views.epoch = epoch;
                 views.made.clear();
                 views.kept_slots.clear();
+                views.next = 0;
                 crate::submission::count(crate::submission::counter::LIST_VIEWS_RESETS);
             }
             let twins = self.twins.get(index as usize).is_some();
+            if let Some(cached) = views.made.get(&words)
+                && super::view_at(words[1], words[2]).as_ref() != Some(&cached.view)
+            {
+                views.made.remove(&words);
+            }
             if !views.made.contains_key(&words) {
+                if views.next + 2 > ListViews::SLOTS {
+                    views.made.clear();
+                    views.kept_slots.clear();
+                    views.next = 0;
+                    crate::submission::count(crate::submission::counter::LIST_VIEWS_RESETS);
+                }
                 let make_started = std::time::Instant::now();
                 let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
+                let at = views.next;
                 // (A constant buffer's bytes are copied for each draw.)
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                     return None;
@@ -3681,11 +3706,24 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, address, kept, listed });
+                views.next = at + 2;
+                views.made.insert(words, ListView { view, at, twin, stride_word, address, kept, listed, seen: recording });
                 crate::submission::count(crate::submission::counter::LIST_VIEWS_MAKES);
                 crate::submission::count_by(crate::submission::counter::LIST_VIEWS_MAKE_US, make_started.elapsed().as_micros() as u64);
             } else {
                 crate::submission::count(crate::submission::counter::LIST_VIEWS_HITS);
+            }
+            {
+                let made = views.made.get_mut(&words)?;
+                if made.seen != recording {
+                    made.seen = recording;
+                    made.listed = Listed {
+                        kind: crate::draw::view_kind(&made.view),
+                        texture: is_texture_view(&made.view),
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                }
             }
             let made = &views.made[&words];
             self.copy_from(index, views.slot(made.at));
@@ -7787,6 +7825,10 @@ struct ListView {
     address: u64,
     kept: Kept,
     listed: Listed,
+    /// The recording that last used this view: `listed` is that
+    /// recording's own state and is reset when another recording
+    /// takes the view over.
+    seen: u64,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -7801,6 +7843,11 @@ struct ListView {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
+    /// The 8-frame epoch `made` belongs to (Brief 118); `u64::MAX`
+    /// until the first recording sets it.
+    epoch: u64,
+    /// The next free descriptor slot pair in `heap`.
+    next: u32,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -7829,7 +7876,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default(), kept_slots: Default::default() })
+            Some(ListViews { recording: 0, epoch: u64::MAX, next: 0, heap, step, start, made: Default::default(), kept_slots: Default::default() })
         }
     }
 
